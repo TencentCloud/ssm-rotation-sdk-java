@@ -16,6 +16,7 @@
 
 package com.tencentcloudapi.ssm.rotation.db;
 
+import com.tencentcloudapi.ssm.rotation.db.pool.PoolGenerationManager;
 import org.slf4j.LoggerFactory;
 
 import javax.sql.DataSource;
@@ -39,6 +40,8 @@ public abstract class AbstractSsmRotationDataSource<T extends DataSource> implem
     private final DynamicSecretRotationDb rotationDb;
     private final T delegateDataSource;
     private final CredentialChangeListener credentialChangeListener;
+    private final PoolGenerationManager<T> generationManager;
+    private final CredentialRotationHandler rotationHandler;
     private final String delegateName;
 
     protected AbstractSsmRotationDataSource(DynamicSecretRotationDb rotationDb,
@@ -48,42 +51,65 @@ public abstract class AbstractSsmRotationDataSource<T extends DataSource> implem
         this.rotationDb = rotationDb;
         this.delegateDataSource = delegateDataSource;
         this.credentialChangeListener = credentialChangeListener;
+        this.generationManager = null;
+        this.rotationHandler = null;
         this.delegateName = delegateName;
+    }
+
+    protected AbstractSsmRotationDataSource(DynamicSecretRotationDb rotationDb,
+                                            PoolGenerationManager<T> generationManager,
+                                            String delegateName) {
+        this.rotationDb = rotationDb;
+        this.delegateDataSource = generationManager.getActivePool();
+        this.credentialChangeListener = null;
+        this.generationManager = generationManager;
+        this.rotationHandler = generationManager;
+        this.delegateName = delegateName;
+        rotationDb.addCredentialRotationHandler(generationManager, generationManager.getActiveGenerationId());
     }
 
     @Override
     public Connection getConnection() throws SQLException {
-        return delegateDataSource.getConnection();
+        String failedGenerationId = rotationDb.getCurrentGenerationId();
+        try {
+            return dataSource().getConnection();
+        } catch (SQLException e) {
+            if (generationManager == null || !rotationDb.isAuthenticationFailure(e)) {
+                throw e;
+            }
+            rotationDb.refreshOnAuthenticationFailure(e, failedGenerationId);
+            return dataSource().getConnection();
+        }
     }
 
     @Override
     public Connection getConnection(String username, String password) throws SQLException {
-        return delegateDataSource.getConnection(username, password);
+        return dataSource().getConnection(username, password);
     }
 
     @Override
     public PrintWriter getLogWriter() throws SQLException {
-        return delegateDataSource.getLogWriter();
+        return dataSource().getLogWriter();
     }
 
     @Override
     public void setLogWriter(PrintWriter out) throws SQLException {
-        delegateDataSource.setLogWriter(out);
+        dataSource().setLogWriter(out);
     }
 
     @Override
     public void setLoginTimeout(int seconds) throws SQLException {
-        delegateDataSource.setLoginTimeout(seconds);
+        dataSource().setLoginTimeout(seconds);
     }
 
     @Override
     public int getLoginTimeout() throws SQLException {
-        return delegateDataSource.getLoginTimeout();
+        return dataSource().getLoginTimeout();
     }
 
     @Override
     public java.util.logging.Logger getParentLogger() throws SQLFeatureNotSupportedException {
-        return delegateDataSource.getParentLogger();
+        return dataSource().getParentLogger();
     }
 
     @Override
@@ -91,16 +117,17 @@ public abstract class AbstractSsmRotationDataSource<T extends DataSource> implem
         if (iface.isInstance(this)) {
             return iface.cast(this);
         }
-        return delegateDataSource.unwrap(iface);
+        return dataSource().unwrap(iface);
     }
 
     @Override
     public boolean isWrapperFor(Class<?> iface) throws SQLException {
-        return iface.isInstance(this) || delegateDataSource.isWrapperFor(iface);
+        return iface.isInstance(this) || dataSource().isWrapperFor(iface);
     }
 
     public boolean isHealthy() {
-        return rotationDb.isHealthy() && isDelegateHealthy(delegateDataSource);
+        return rotationDb.isHealthy() && (generationManager != null
+                ? generationManager.isHealthy() : isDelegateHealthy(delegateDataSource));
     }
 
     public DynamicSecretRotationDb.HealthCheckResult getHealthCheckResult() {
@@ -112,7 +139,11 @@ public abstract class AbstractSsmRotationDataSource<T extends DataSource> implem
     }
 
     protected T getDelegateDataSource() {
-        return delegateDataSource;
+        return generationManager == null ? delegateDataSource : generationManager.getActivePool();
+    }
+
+    private DataSource dataSource() {
+        return generationManager == null ? delegateDataSource : generationManager;
     }
 
     protected boolean isDelegateHealthy(T delegateDataSource) {
@@ -127,8 +158,16 @@ public abstract class AbstractSsmRotationDataSource<T extends DataSource> implem
             rotationDb.removeCredentialChangeListener(credentialChangeListener);
         }
 
+        if (rotationHandler != null) {
+            rotationDb.removeCredentialRotationHandler(rotationHandler);
+        }
+
         try {
-            closeDelegate(delegateDataSource);
+            if (generationManager != null) {
+                generationManager.close();
+            } else {
+                closeDelegate(delegateDataSource);
+            }
             log.info("{} closed", delegateName);
         } catch (Exception e) {
             log.warn("Error closing {}: {}", delegateName, e.getMessage(), e);

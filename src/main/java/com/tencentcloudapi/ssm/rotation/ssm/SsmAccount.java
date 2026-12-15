@@ -23,11 +23,11 @@ import lombok.Getter;
  * SSM 服务账号配置类
  * 用于存储访问凭据管理系统（SSM）所需的认证信息
  * 
- * <h2>SDK 支持的三种核心认证方式</h2>
+ * <h2>SDK 支持的认证方式</h2>
  * 
  * <pre>
  * ┌──────────────────────────────────────────────────────────────────────────┐
- * │                    SDK 核心认证方式（三种）                               │
+ * │                    SDK 核心认证方式                                      │
  * ├──────────────────────────────────────────────────────────────────────────┤
  * │                                                                          │
  * │  1. 角色绑定                                                             │
@@ -43,6 +43,7 @@ import lombok.Getter;
  * │  3. 固定凭据（不推荐）                                                    │
  * │     - 使用固定 AK/SK                                                     │
  * │     - 使用方法: SsmAccount.withPermanentCredential(id, key, region)      │
+ * │  4. OIDC 角色：SsmAccount.withOidc(region)，由云 SDK 刷新临时凭据       │
  * │                                                                          │
  * └──────────────────────────────────────────────────────────────────────────┘
  * </pre>
@@ -52,6 +53,7 @@ import lombok.Getter;
  * <table border="1">
  *   <tr><th>环境</th><th>推荐方式</th><th>工厂方法</th><th>说明</th></tr>
  *   <tr><td>CVM</td><td>角色绑定</td><td>withCamRole()</td><td>唯一支持角色绑定的资源</td></tr>
+ *   <tr><td>TKE Pod</td><td>OIDC</td><td>withOidc()</td><td>云 SDK 读取 Token 文件并获取角色临时凭据</td></tr>
  *   <tr><td>其他</td><td>临时凭据</td><td>withTemporaryCredential()</td><td>用户自行获取临时凭据</td></tr>
  * </table>
  * 
@@ -108,6 +110,12 @@ public class SsmAccount {
      * 如果不设置，将使用默认的 SSM 服务地址
      */
     private String endpoint;
+
+    /**
+     * OIDC 认证时访问 STS 服务的自定义接入点 URL（可选）
+     * 如果不设置，将尝试读取环境变量 TKE_STS_ENDPOINT，仍未配置则使用默认的 STS 服务地址
+     */
+    private String stsEndpoint;
 
     /**
      * 默认构造函数
@@ -269,10 +277,25 @@ public class SsmAccount {
     }
 
     /**
-     * 验证配置参数的有效性
+     * 设置 OIDC 认证时访问 STS 服务的自定义接入点
      *
-     * @throws SsmRotationException 当配置参数无效时抛出
+     * @param stsEndpoint 自定义 STS 接入点 URL（例如 sts.internal.tencentcloudapi.com）
+     * @return 当前实例（支持链式调用）
      */
+    public SsmAccount withStsEndpoint(String stsEndpoint) {
+        this.stsEndpoint = stsEndpoint;
+        return this;
+    }
+
+    /** Use the cloud SDK OIDC provider and its TKE environment variables. */
+    public static SsmAccount withOidc(String region) {
+        SsmAccount account = new SsmAccount();
+        account.credentialType = CredentialType.OIDC;
+        account.region = region;
+        return account;
+    }
+
+    /** Validate the account configuration. */
     public void validate() throws SsmRotationException {
         if (region == null || region.trim().isEmpty()) {
             throw new SsmRotationException(SsmRotationException.ERROR_CONFIG, "region cannot be null or empty");
@@ -303,6 +326,9 @@ public class SsmAccount {
                         "token cannot be null or empty for TEMPORARY credential type");
                 }
                 break;
+            case OIDC:
+                // OIDC 环境变量在 SsmRequester 创建凭据时校验。
+                break;
             case CAM_ROLE:
                 if (roleName == null || roleName.trim().isEmpty()) {
                     throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
@@ -325,7 +351,7 @@ public class SsmAccount {
         
         if (credentialType == CredentialType.CAM_ROLE) {
             sb.append(", roleName='").append(roleName).append("'");
-        } else {
+        } else if (credentialType != CredentialType.OIDC) {
             sb.append(", secretId='");
             if (secretId == null) {
                 sb.append("null");
@@ -344,6 +370,9 @@ public class SsmAccount {
         sb.append(", region='").append(region).append("'");
         if (endpoint != null) {
             sb.append(", endpoint='").append(endpoint).append("'");
+        }
+        if (stsEndpoint != null) {
+            sb.append(", stsEndpoint='").append(stsEndpoint).append("'");
         }
         sb.append('}');
         return sb.toString();

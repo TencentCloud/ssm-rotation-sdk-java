@@ -120,6 +120,17 @@ public class DbConfigTest {
         config.validate();
     }
 
+    @Test(expected = SsmRotationException.class)
+    public void testDangerousJdbcParam_inJdbcProperties() throws SsmRotationException {
+        DbConfig config = DbConfig.builder()
+                .secretName("test-secret")
+                .ipAddress("127.0.0.1")
+                .port(3306)
+                .jdbcProperties(java.util.Collections.singletonMap("AutoDeserialize", "true"))
+                .build();
+        config.validate();
+    }
+
     @Test
     public void testSafeJdbcParams() throws SsmRotationException {
         DbConfig config = DbConfig.builder()

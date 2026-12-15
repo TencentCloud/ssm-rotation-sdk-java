@@ -79,6 +79,24 @@ public class DynamicSecretRotationConfig {
      */
     private ExecutorService credentialChangeExecutor;
 
+    /** Maximum time to drain the previous connection generation. */
+    @Builder.Default
+    private long drainTimeoutMs = 30000;
+
+    /** Timeout for candidate generation validation queries. */
+    @Builder.Default
+    private int validationTimeoutSeconds = 5;
+
+    /** Preserves the public 1.0.2 all-arguments constructor descriptor. */
+    public DynamicSecretRotationConfig(DbConfig dbConfig,
+                                       SsmAccount ssmServiceConfig,
+                                       long watchChangeIntervalMs,
+                                       ScheduledExecutorService watchScheduler,
+                                       ExecutorService credentialChangeExecutor) {
+        this(dbConfig, ssmServiceConfig, watchChangeIntervalMs, watchScheduler,
+                credentialChangeExecutor, 30000, 5);
+    }
+
     /**
      * 验证配置参数的有效性
      *
@@ -118,6 +136,14 @@ public class DynamicSecretRotationConfig {
         if (credentialChangeExecutor != null && credentialChangeExecutor.isShutdown()) {
             throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
                 "credentialChangeExecutor is already shutdown");
+        }
+        if (drainTimeoutMs < 0) {
+            throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
+                    "drainTimeoutMs cannot be negative");
+        }
+        if (validationTimeoutSeconds <= 0 || validationTimeoutSeconds > 300) {
+            throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
+                    "validationTimeoutSeconds must be between 1 and 300");
         }
     }
 }

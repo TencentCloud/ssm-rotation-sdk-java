@@ -20,11 +20,11 @@ package com.tencentcloudapi.ssm.rotation.ssm;
  * 凭据类型枚举
  * 定义 SDK 支持的凭据获取方式
  * 
- * <h2>SDK 支持的三种核心认证方式</h2>
+ * <h2>SDK 支持的认证方式</h2>
  * 
  * <pre>
  * ┌──────────────────────────────────────────────────────────────────────────┐
- * │                    SDK 核心认证方式（三种）                               │
+ * │                    SDK 核心认证方式                                      │
  * ├──────────────────────────────────────────────────────────────────────────┤
  * │                                                                          │
  * │  1. 角色绑定（CAM_ROLE）                                                  │
@@ -39,6 +39,7 @@ package com.tencentcloudapi.ssm.rotation.ssm;
  * │  3. 固定凭据（PERMANENT）                                                 │
  * │     - 使用固定 AK/SK                                                     │
  * │     - 不推荐在生产环境使用                                               │
+ * │  4. OIDC：通过 OIDC Token 获取并刷新角色临时凭据                        │
  * │                                                                          │
  * └──────────────────────────────────────────────────────────────────────────┘
  * </pre>
@@ -48,6 +49,7 @@ package com.tencentcloudapi.ssm.rotation.ssm;
  * <table border="1">
  *   <tr><th>环境</th><th>推荐方式</th><th>临时凭据获取途径</th></tr>
  *   <tr><td>CVM</td><td>角色绑定 (CAM_ROLE)</td><td>元数据服务自动获取</td></tr>
+ *   <tr><td>TKE Pod</td><td>OIDC</td><td>OIDC Token 换取角色临时凭据</td></tr>
  *   <tr><td>其他</td><td>临时凭据 (TEMPORARY)</td><td>STS API 或外部凭据管理系统</td></tr>
  * </table>
  * 
@@ -103,5 +105,21 @@ public enum CredentialType {
      * - 本地开发调试
      * - 快速功能验证
      */
-    PERMANENT
+    PERMANENT,
+
+    /**
+     * OIDC 角色认证方式
+     *
+     * 使用 OIDC Token 通过 STS 获取角色临时凭据，无需配置长期 AK/SK
+     * 腾讯云 SDK 在凭据接近过期时重新读取 Token 文件并刷新临时凭据
+     *
+     * 适用于 TKE Pod OIDC 身份，以及提供相同环境变量和 Token 文件的环境
+     *
+     * 注意：
+     * - 需要配置 TKE_REGION、TKE_PROVIDER_ID、TKE_ROLE_ARN 和 TKE_WEB_IDENTITY_TOKEN_FILE
+     * - Token 文件需可读取，并由身份提供方持续更新
+     * - 需要配置角色信任策略和访问 SSM 的权限，并确保 STS 网络可达
+     * - 无公网出口的 Pod 可通过 SsmAccount.withStsEndpoint()、Spring 配置 ssm.rotation.credential.sts-endpoint 或环境变量 TKE_STS_ENDPOINT 指定 STS 内网接入点（如 sts.internal.tencentcloudapi.com）
+     */
+    OIDC
 }

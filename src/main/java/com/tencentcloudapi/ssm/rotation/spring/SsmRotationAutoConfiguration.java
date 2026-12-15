@@ -17,6 +17,7 @@
 package com.tencentcloudapi.ssm.rotation.spring;
 
 import com.tencentcloudapi.ssm.rotation.SsmRotationException;
+import com.tencentcloudapi.ssm.rotation.dialect.DatabaseDialectRegistry;
 import com.tencentcloudapi.ssm.rotation.quickstart.SsmRotationDataSourceFactory;
 import com.tencentcloudapi.ssm.rotation.quickstart.SsmRotationDataSourceOptions;
 import com.tencentcloudapi.ssm.rotation.quickstart.SsmRotationPoolType;
@@ -104,6 +105,10 @@ public class SsmRotationAutoConfiguration {
                 SsmRotationDataSourceOptions options = toOptions(properties, value);
                 dataSourceMap.put(key, SsmRotationDataSourceFactory.createDataSource(options));
             }
+            if (primaryCount != 1) {
+                throw new BeanCreationException(
+                        "Exactly one datasource must set primary=true in multi mode, current: " + primaryCount);
+            }
         } catch (Exception e) {
             // 部分数据源创建失败，清理已创建的数据源，防止资源泄漏
             for (DataSource ds : dataSourceMap.values()) {
@@ -120,17 +125,13 @@ public class SsmRotationAutoConfiguration {
             throw e;
         }
 
-        if (primaryCount != 1) {
-            throw new BeanCreationException("Exactly one datasource must set primary=true in multi mode, current: "
-                    + primaryCount);
-        }
-
         log.info("SSM rotation multi datasource initialized, count={}, primary={}",
                 dataSourceMap.size(), primaryKey);
         return new SsmRotationManagedDataSources(primaryKey, dataSourceMap);
     }
 
-    @Bean(name = "dataSource")
+    /** Lifecycle is owned by {@code ssmRotationManagedDataSources}; disable inferred close to avoid closing twice. */
+    @Bean(name = "dataSource", destroyMethod = "")
     @Primary
     @ConditionalOnMissingBean(DataSource.class)
     @ConditionalOnProperty(prefix = "ssm.rotation", name = "mode", havingValue = "multi")
@@ -145,7 +146,8 @@ public class SsmRotationAutoConfiguration {
     }
 
     private SsmRotationDataSourceOptions toOptions(SsmRotationProperties root,
-                                                   SsmRotationProperties.DataSourceProperties ds) {
+                                                   SsmRotationProperties.DataSourceProperties ds)
+            throws SsmRotationException {
         SsmRotationProperties.DbProperties db = ds.getDb() == null
                 ? new SsmRotationProperties.DbProperties()
                 : ds.getDb();
@@ -171,17 +173,56 @@ public class SsmRotationAutoConfiguration {
                 .token(credential.getToken())
                 .roleName(credential.getRoleName())
                 .endpoint(credential.getEndpoint())
+                .stsEndpoint(credential.getStsEndpoint())
                 .secretName(ds.getSecretName())
                 .ipAddress(db.getIp())
-                .port(db.getPort() == null ? 3306 : db.getPort())
+                .port(resolvePort(db))
                 .dbName(db.getName())
                 .paramStr(db.getParamStr())
+                .databaseType(valueOrDefault(db.getType(), "mysql"))
+                .jdbcProperties(db.getJdbcProperties() == null
+                        ? new java.util.LinkedHashMap<>() : db.getJdbcProperties())
                 .connectTimeoutSeconds(db.getConnectTimeoutSeconds() == null ? 5 : db.getConnectTimeoutSeconds())
                 .socketTimeoutSeconds(db.getSocketTimeoutSeconds() == null ? 5 : db.getSocketTimeoutSeconds())
+                .drainTimeoutMs(resolveDrainTimeoutMs(root, ds))
+                .validationTimeoutSeconds(resolveValidationTimeoutSeconds(root, ds))
                 .druid(buildDruidOptions(ds.getDruid()))
                 .hikari(buildHikariOptions(ds.getHikari()))
                 .dbcp(buildDbcpOptions(ds.getDbcp()))
                 .build();
+    }
+
+    private int resolvePort(SsmRotationProperties.DbProperties db) throws SsmRotationException {
+        if (db.isPortExplicitlySet() && db.getPort() != null) {
+            return db.getPort();
+        }
+        return new DatabaseDialectRegistry().require(valueOrDefault(db.getType(), "mysql")).defaultPort();
+    }
+
+    private long resolveDrainTimeoutMs(SsmRotationProperties root,
+                                       SsmRotationProperties.DataSourceProperties dataSource) {
+        if (dataSource.getRotation() != null && dataSource.getRotation().getDrainTimeoutMs() != null) {
+            return dataSource.getRotation().getDrainTimeoutMs();
+        }
+        return dataSource.getDrainTimeoutMs() == null
+                ? root.getDrainTimeoutMs() : dataSource.getDrainTimeoutMs();
+    }
+
+    private int resolveValidationTimeoutSeconds(SsmRotationProperties root,
+                                                SsmRotationProperties.DataSourceProperties dataSource)
+            throws SsmRotationException {
+        if (dataSource.getRotation() != null
+                && dataSource.getRotation().getValidationTimeoutMs() != null) {
+            long timeoutMs = dataSource.getRotation().getValidationTimeoutMs();
+            // Same bounds as RotatingDataSource.Builder; invalid values fail instead of being clamped.
+            if (timeoutMs <= 0 || timeoutMs > 300000L) {
+                throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
+                        "validationTimeoutMs must be between 1 and 300000");
+            }
+            return (int) ((timeoutMs + 999L) / 1000L);
+        }
+        return dataSource.getValidationTimeoutSeconds() == null
+                ? root.getValidationTimeoutSeconds() : dataSource.getValidationTimeoutSeconds();
     }
 
     private CredentialType defaultCredentialType(CredentialType type) {
@@ -200,7 +241,7 @@ public class SsmRotationAutoConfiguration {
                 .maxWait(valueOrDefault(source.getMaxWait(), 60000L))
                 .timeBetweenEvictionRunsMillis(valueOrDefault(source.getTimeBetweenEvictionRunsMillis(), 60000L))
                 .minEvictableIdleTimeMillis(valueOrDefault(source.getMinEvictableIdleTimeMillis(), 300000L))
-                .validationQuery(valueOrDefault(source.getValidationQuery(), "SELECT 1"))
+                .validationQuery(source.getValidationQuery())
                 .testWhileIdle(valueOrDefault(source.getTestWhileIdle(), true))
                 .testOnBorrow(valueOrDefault(source.getTestOnBorrow(), false))
                 .testOnReturn(valueOrDefault(source.getTestOnReturn(), false))
@@ -221,7 +262,7 @@ public class SsmRotationAutoConfiguration {
                 .connectionTimeout(valueOrDefault(source.getConnectionTimeout(), 30000L))
                 .idleTimeout(valueOrDefault(source.getIdleTimeout(), 600000L))
                 .maxLifetime(valueOrDefault(source.getMaxLifetime(), 1800000L))
-                .connectionTestQuery(valueOrDefault(source.getConnectionTestQuery(), "SELECT 1"))
+                .connectionTestQuery(source.getConnectionTestQuery())
                 .poolName(valueOrDefault(source.getPoolName(), "SSM-Rotation-HikariPool"))
                 .extraProperties(source.getExtraProperties() == null ? new java.util.LinkedHashMap<>() : source.getExtraProperties())
                 .build();
@@ -241,7 +282,7 @@ public class SsmRotationAutoConfiguration {
                 .timeBetweenEvictionRunsMillis(valueOrDefault(source.getTimeBetweenEvictionRunsMillis(), 60000L))
                 .minEvictableIdleTimeMillis(valueOrDefault(source.getMinEvictableIdleTimeMillis(), 300000L))
                 .softMinEvictableIdleTimeMillis(valueOrDefault(source.getSoftMinEvictableIdleTimeMillis(), 120000L))
-                .validationQuery(valueOrDefault(source.getValidationQuery(), "SELECT 1"))
+                .validationQuery(source.getValidationQuery())
                 .testWhileIdle(valueOrDefault(source.getTestWhileIdle(), true))
                 .testOnBorrow(valueOrDefault(source.getTestOnBorrow(), true))
                 .testOnReturn(valueOrDefault(source.getTestOnReturn(), false))
@@ -338,7 +379,7 @@ public class SsmRotationAutoConfiguration {
                     Object value = environment.getProperty(key);
                     if (value != null) {
                         extraProperties.put(camelCaseName, value);
-                        log.debug("Collected extra pool property: {} = {}", camelCaseName, value);
+                        log.debug("Collected extra pool property: {}", camelCaseName);
                     }
                 }
             }

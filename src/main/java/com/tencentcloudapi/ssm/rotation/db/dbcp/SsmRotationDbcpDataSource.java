@@ -20,9 +20,12 @@ import org.apache.commons.dbcp2.BasicDataSource;
 import com.tencentcloudapi.ssm.rotation.SsmRotationException;
 import com.tencentcloudapi.ssm.rotation.config.DynamicSecretRotationConfig;
 import com.tencentcloudapi.ssm.rotation.db.AbstractSsmRotationDataSource;
-import com.tencentcloudapi.ssm.rotation.db.CredentialChangeListener;
 import com.tencentcloudapi.ssm.rotation.db.DynamicSecretRotationDb;
 import com.tencentcloudapi.ssm.rotation.db.ExtraPropertiesApplier;
+import com.tencentcloudapi.ssm.rotation.db.pool.PoolFactory;
+import com.tencentcloudapi.ssm.rotation.db.pool.PoolGenerationManager;
+import com.tencentcloudapi.ssm.rotation.db.pool.PoolLifecycle;
+import com.tencentcloudapi.ssm.rotation.ssm.AccountSnapshot;
 import com.tencentcloudapi.ssm.rotation.ssm.DbAccount;
 import lombok.extern.slf4j.Slf4j;
 
@@ -30,7 +33,19 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
-import java.util.Map;
+import java.beans.BeanInfo;
+import java.beans.Introspector;
+import java.beans.PropertyDescriptor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * 基于 Apache Commons DBCP2 连接池的 SSM 凭据轮转数据源
@@ -41,8 +56,8 @@ import java.util.Map;
  * <h2>核心特性</h2>
  * <ul>
  *   <li>实现标准 {@link DataSource} 接口，可直接替换原有数据源</li>
- *   <li>凭据轮转时自动更新 DBCP 的用户名密码</li>
- *   <li>凭据轮转时自动清空空闲连接池，新连接使用新凭据</li>
+ *   <li>凭据轮转时创建并校验独立的新连接池代际</li>
+ *   <li>原子切换后排空旧代际连接，新借用使用新代际</li>
  *   <li>支持 Builder 模式配置，提供合理默认值</li>
  *   <li>支持传入自定义 BasicDataSource 进行精细配置</li>
  * </ul>
@@ -67,9 +82,8 @@ import java.util.Map;
 public class SsmRotationDbcpDataSource extends AbstractSsmRotationDataSource<BasicDataSource> {
 
     private SsmRotationDbcpDataSource(DynamicSecretRotationDb rotationDb,
-                                      BasicDataSource basicDataSource,
-                                      CredentialChangeListener credentialChangeListener) {
-        super(rotationDb, basicDataSource, credentialChangeListener, "BasicDataSource");
+                                      PoolGenerationManager<BasicDataSource> generationManager) {
+        super(rotationDb, generationManager, "BasicDataSource");
     }
 
     public static Builder builder() {
@@ -114,7 +128,7 @@ public class SsmRotationDbcpDataSource extends AbstractSsmRotationDataSource<Bas
         private long timeBetweenEvictionRunsMillis = 60000;
         private long minEvictableIdleTimeMillis = 300000;
         private long softMinEvictableIdleTimeMillis = 120000;
-        private String validationQuery = "SELECT 1";
+        private String validationQuery;
         private boolean testWhileIdle = true;
         private boolean testOnBorrow = true;
         private boolean testOnReturn = false;
@@ -128,6 +142,9 @@ public class SsmRotationDbcpDataSource extends AbstractSsmRotationDataSource<Bas
          * 高级模式：用户自定义的 BasicDataSource
          */
         private BasicDataSource customBasicDataSource;
+
+        /** Factory mode for non-JavaBean and connection-level DBCP configuration. */
+        private Supplier<BasicDataSource> customBasicDataSourceFactory;
 
         public Builder rotationConfig(DynamicSecretRotationConfig rotationConfig) {
             this.rotationConfig = rotationConfig;
@@ -207,7 +224,7 @@ public class SsmRotationDbcpDataSource extends AbstractSsmRotationDataSource<Bas
         }
 
         /**
-         * 设置验证查询 SQL，默认 "SELECT 1"
+         * 设置验证查询 SQL；未设置时使用数据库方言默认值（内置 MySQL/PostgreSQL/SQL Server 为 "SELECT 1"）
          */
         public Builder validationQuery(String validationQuery) {
             this.validationQuery = validationQuery;
@@ -256,10 +273,28 @@ public class SsmRotationDbcpDataSource extends AbstractSsmRotationDataSource<Bas
         /**
          * 高级模式：传入自定义的 BasicDataSource
          * 
-         * <p>SDK 会自动设置 url、username、password，其他配置由用户自行控制。</p>
+         * <p>SDK 会复制公开的 JavaBean 属性，并自动设置 url、username、password。
+         * 需要保留连接属性或子类配置时，应使用
+         * {@link #customBasicDataSourceFactory(Supplier)}。</p>
          */
         public Builder customBasicDataSource(BasicDataSource customBasicDataSource) {
             this.customBasicDataSource = customBasicDataSource;
+            return this;
+        }
+
+        /**
+         * Supplies a new, uninitialized DBCP instance for every connection generation.
+         * The supplier must never return the same instance twice. The SDK overwrites
+         * only URL and credentials, so connection properties configured by the supplier
+         * are preserved without reflective access.
+         *
+         * @since 1.1.0
+         */
+        public Builder customBasicDataSourceFactory(Supplier<BasicDataSource> factory) {
+            if (factory == null) {
+                throw new IllegalArgumentException("factory cannot be null");
+            }
+            this.customBasicDataSourceFactory = factory;
             return this;
         }
 
@@ -268,118 +303,224 @@ public class SsmRotationDbcpDataSource extends AbstractSsmRotationDataSource<Bas
                 throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
                         "rotationConfig cannot be null");
             }
-
-            // 1. 创建 SSM 凭据轮转连接工厂
-            DynamicSecretRotationDb rotationDb = new DynamicSecretRotationDb(rotationConfig);
-
-            // 2. 获取初始凭据
-            DbAccount initialAccount = rotationDb.getCurrentAccount();
-            String jdbcUrl = rotationDb.buildJdbcUrl();
-
-            // 3. 创建或配置 BasicDataSource
-            BasicDataSource dbcp;
-            if (customBasicDataSource != null) {
-                dbcp = customBasicDataSource;
-            } else {
-                dbcp = new BasicDataSource();
-                dbcp.setMaxTotal(maxTotal);
-                dbcp.setMinIdle(minIdle);
-                dbcp.setMaxIdle(maxIdle);
-                dbcp.setInitialSize(initialSize);
-                dbcp.setMaxWait(Duration.ofMillis(maxWaitMillis));
-                dbcp.setDurationBetweenEvictionRuns(Duration.ofMillis(timeBetweenEvictionRunsMillis));
-                dbcp.setMinEvictableIdle(Duration.ofMillis(minEvictableIdleTimeMillis));
-                dbcp.setSoftMinEvictableIdle(Duration.ofMillis(softMinEvictableIdleTimeMillis));
-                dbcp.setValidationQuery(validationQuery);
-                dbcp.setTestWhileIdle(testWhileIdle);
-                dbcp.setTestOnBorrow(testOnBorrow);
-                dbcp.setTestOnReturn(testOnReturn);
-
-                // 应用扩展属性：通过反射调用 DBCP 原生 setter，支持用户配置 SDK 未显式暴露的参数
-                ExtraPropertiesApplier.apply(dbcp, extraProperties);
+            if (customBasicDataSource != null && customBasicDataSourceFactory != null) {
+                throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
+                        "customBasicDataSource and customBasicDataSourceFactory are mutually exclusive");
             }
 
-            // 设置连接信息
-            dbcp.setUrl(jdbcUrl);
-            dbcp.setUsername(initialAccount.getUserName());
-            dbcp.setPassword(initialAccount.getPassword());
-
-            // 4. 验证连接池可用（DBCP 在首次 getConnection 时才真正初始化）
+            DynamicSecretRotationDb rotationDb = new DynamicSecretRotationDb(rotationConfig);
+            BasicDataSource initial = null;
+            PoolGenerationManager<BasicDataSource> manager = null;
             try {
-                Connection testConn = dbcp.getConnection();
-                testConn.close();
-                log.info("BasicDataSource initialized, url={}, username={}, maxTotal={}, minIdle={}",
-                        jdbcUrl, initialAccount.getUserName(), dbcp.getMaxTotal(), dbcp.getMinIdle());
-            } catch (SQLException e) {
+                final DbcpPoolSource poolSource;
+                if (customBasicDataSourceFactory != null) {
+                    poolSource = () -> requirePool(customBasicDataSourceFactory.get());
+                } else if (customBasicDataSource != null) {
+                    poolSource = () -> copyTemplate(customBasicDataSource);
+                } else {
+                    String defaultValidationQuery = rotationDb.getDefaultValidationQuery();
+                    poolSource = () -> createConfiguredDataSource(defaultValidationQuery);
+                }
+
+                BasicDataSource template = poolSource.create();
+                String candidateValidationQuery = template.getValidationQuery();
+                if (candidateValidationQuery == null || candidateValidationQuery.trim().isEmpty()) {
+                    candidateValidationQuery = rotationDb.getDefaultValidationQuery();
+                }
+                final AtomicReference<BasicDataSource> firstPool =
+                        new AtomicReference<BasicDataSource>(template);
+                final Set<BasicDataSource> issuedPools = Collections.newSetFromMap(
+                        new IdentityHashMap<BasicDataSource, Boolean>());
+                PoolFactory<BasicDataSource> factory = (snapshot, generationId) -> {
+                    BasicDataSource candidate = firstPool.getAndSet(null);
+                    if (candidate == null) {
+                        candidate = poolSource.create();
+                    }
+                    synchronized (issuedPools) {
+                        if (!issuedPools.add(candidate)) {
+                            throw new IllegalStateException(
+                                    "BasicDataSource factory must return a new instance for each generation");
+                        }
+                    }
+                    try {
+                        return configurePool(rotationDb, candidate, snapshot);
+                    } catch (Exception | Error e) {
+                        synchronized (issuedPools) {
+                            issuedPools.remove(candidate);
+                        }
+                        closeQuietly(candidate);
+                        throw e;
+                    }
+                };
+                DynamicSecretRotationDb.SnapshotState initialState = currentState(rotationDb);
+                String initialGeneration = initialState.getGenerationId();
+                initial = factory.create(initialState.getSnapshot(), initialGeneration);
+                manager = new PoolGenerationManager<BasicDataSource>(initial,
+                        initialGeneration, factory, new DbcpLifecycle(issuedPools),
+                        candidateValidationQuery, rotationConfig.getValidationTimeoutSeconds(),
+                        rotationConfig.getDrainTimeoutMs());
+                manager.validateActive();
+                log.info("SsmRotationDbcpDataSource initialized, type={}, generation={}",
+                        rotationDb.getDatabaseDialect().id(), rotationDb.getCurrentGenerationId());
+                return new SsmRotationDbcpDataSource(rotationDb, manager);
+            } catch (Exception | Error e) {
+                if (manager != null) {
+                    manager.close();
+                } else if (initial != null) {
+                    closeQuietly(initial);
+                }
                 rotationDb.close();
-                try {
-                    dbcp.close();
-                } catch (Exception ignored) {
+                if (e instanceof Error) {
+                    throw (Error) e;
                 }
                 throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
                         "Failed to initialize BasicDataSource: " + e.getMessage(), e);
             }
+        }
 
-            // 5. 注册凭据变更监听器
-            CredentialChangeListener listener = new DbcpCredentialChangeListener(dbcp);
-            rotationDb.addCredentialChangeListener(listener);
+        private BasicDataSource createConfiguredDataSource() {
+            return createConfiguredDataSource(null);
+        }
 
-            log.info("SsmRotationDbcpDataSource created successfully");
-            return new SsmRotationDbcpDataSource(rotationDb, dbcp, listener);
+        private BasicDataSource createConfiguredDataSource(String defaultValidationQuery) {
+            BasicDataSource candidate = new BasicDataSource();
+            candidate.setMaxTotal(maxTotal);
+            candidate.setMinIdle(minIdle);
+            candidate.setMaxIdle(maxIdle);
+            candidate.setInitialSize(initialSize);
+            candidate.setMaxWait(Duration.ofMillis(maxWaitMillis));
+            candidate.setDurationBetweenEvictionRuns(Duration.ofMillis(timeBetweenEvictionRunsMillis));
+            candidate.setMinEvictableIdle(Duration.ofMillis(minEvictableIdleTimeMillis));
+            candidate.setSoftMinEvictableIdle(Duration.ofMillis(softMinEvictableIdleTimeMillis));
+            candidate.setValidationQuery(isBlank(validationQuery) ? defaultValidationQuery : validationQuery);
+            candidate.setTestWhileIdle(testWhileIdle);
+            candidate.setTestOnBorrow(testOnBorrow);
+            candidate.setTestOnReturn(testOnReturn);
+            ExtraPropertiesApplier.apply(candidate, extraProperties);
+            return candidate;
+        }
+
+        private static void closeQuietly(BasicDataSource dataSource) {
+            try {
+                dataSource.close();
+            } catch (Exception e) {
+                log.warn("Could not close BasicDataSource: {}", e.getMessage());
+            }
+        }
+
+        private static BasicDataSource requirePool(BasicDataSource candidate) {
+            if (candidate == null) {
+                throw new IllegalStateException("BasicDataSource factory returned null");
+            }
+            if (candidate.isClosed() || candidate.getConnectionPool() != null) {
+                throw new IllegalStateException(
+                        "BasicDataSource factory must return an open, uninitialized instance");
+            }
+            return candidate;
+        }
+
+        private static BasicDataSource configurePool(DynamicSecretRotationDb rotationDb,
+                                                     BasicDataSource candidate,
+                                                     AccountSnapshot snapshot) throws Exception {
+            candidate.setUrl(rotationDb.buildJdbcUrl());
+            Properties properties = rotationDb.buildConnectionProperties(snapshot.getAccount());
+            if (properties == null) {
+                properties = legacyProperties(snapshot.getAccount());
+            }
+            candidate.setUsername(properties.getProperty("user"));
+            candidate.setPassword(properties.getProperty("password"));
+            properties.remove("user");
+            properties.remove("password");
+            for (String name : properties.stringPropertyNames()) {
+                candidate.addConnectionProperty(name, properties.getProperty(name));
+            }
+            return candidate;
+        }
+
+        private static Properties legacyProperties(DbAccount account) {
+            Properties properties = new Properties();
+            properties.setProperty("user", account.getUserName());
+            properties.setProperty("password", account.getPassword());
+            return properties;
+        }
+
+        private static boolean isBlank(String value) {
+            return value == null || value.trim().isEmpty();
+        }
+
+        private static DynamicSecretRotationDb.SnapshotState currentState(DynamicSecretRotationDb rotationDb) {
+            DynamicSecretRotationDb.SnapshotState state = rotationDb.getCurrentSnapshotState();
+            if (state == null) {
+                throw new IllegalStateException("rotation snapshot is not initialized");
+            }
+            return state;
+        }
+
+        private static BasicDataSource copyTemplate(BasicDataSource source) throws Exception {
+            BasicDataSource target = new BasicDataSource();
+            Set<String> excluded = new HashSet<String>(Arrays.asList(
+                    "class", "closed", "connection", "connectionPool", "jmxName",
+                    "loginTimeout", "logWriter", "numActive", "numIdle", "parentLogger",
+                    "password", "registeredJmxName", "url", "username"));
+            BeanInfo beanInfo = Introspector.getBeanInfo(BasicDataSource.class, Object.class);
+            for (PropertyDescriptor descriptor : beanInfo.getPropertyDescriptors()) {
+                Method read = descriptor.getReadMethod();
+                Method write = descriptor.getWriteMethod();
+                if (excluded.contains(descriptor.getName()) || read == null || write == null
+                        || read.getParameterTypes().length != 0
+                        || write.getParameterTypes().length != 1
+                        || !write.getParameterTypes()[0].isAssignableFrom(read.getReturnType())) {
+                    continue;
+                }
+                try {
+                    write.invoke(target, read.invoke(source));
+                } catch (InvocationTargetException e) {
+                    throw new IllegalStateException("Cannot copy DBCP property " + descriptor.getName(),
+                            e.getCause());
+                }
+            }
+            return target;
+        }
+
+        private interface DbcpPoolSource {
+            BasicDataSource create() throws Exception;
         }
     }
 
-    // ==================== 内部类 ====================
+    private static final class DbcpLifecycle implements PoolLifecycle<BasicDataSource> {
+        /** Shared with the pool factory; retired pools are removed so they can be garbage collected. */
+        private final Set<BasicDataSource> issuedPools;
 
-    /**
-     * DBCP 凭据变更监听器
-     */
-    @Slf4j
-    private static class DbcpCredentialChangeListener implements CredentialChangeListener {
-
-        private final BasicDataSource basicDataSource;
-
-        DbcpCredentialChangeListener(BasicDataSource basicDataSource) {
-            this.basicDataSource = basicDataSource;
+        private DbcpLifecycle(Set<BasicDataSource> issuedPools) {
+            this.issuedPools = issuedPools;
         }
 
         @Override
-        public void onCredentialChanged(DbAccount oldAccount, DbAccount newAccount) {
-            log.info("Credential rotated, updating BasicDataSource: {} -> {}",
-                    oldAccount.getUserName(), newAccount.getUserName());
+        public void beginDrain(BasicDataSource dataSource) throws Exception {
+            dataSource.setMinIdle(0);
+            dataSource.setMinEvictableIdle(Duration.ZERO);
+            dataSource.setSoftMinEvictableIdle(Duration.ZERO);
+            dataSource.evict();
+        }
 
+        @Override
+        public void discard(BasicDataSource dataSource, Connection connection) {
+            dataSource.invalidateConnection(connection);
+        }
+
+        @Override
+        public void close(BasicDataSource dataSource) throws SQLException {
             try {
-                int numActive = basicDataSource.getNumActive();
-                int numIdle = basicDataSource.getNumIdle();
-
-                log.info("DBCP pool status before credential update: active={}, idle={}",
-                        numActive, numIdle);
-
-                // 1. 更新凭据（先 password 后 username，缩短非原子更新的不一致窗口）
-                basicDataSource.setPassword(newAccount.getPassword());
-                basicDataSource.setUsername(newAccount.getUserName());
-
-                // 2. 清空所有空闲连接，确保旧凭据连接不会被复用
-                // 注意：evict() 只逐出满足空闲时间条件的连接，不保证清除所有旧凭据连接。
-                // 这里使用先将 minIdle 置 0 再 clear() 的方式，确保所有空闲连接被关闭。
-                int originalMinIdle = basicDataSource.getMinIdle();
-                try {
-                    basicDataSource.setMinIdle(0);
-                    // 使用 invalidateConnection 逐个关闭空闲连接的方式不可行，
-                    // 改用 evict + 设置 softMinEvictableIdle 为 0 来强制逐出
-                    basicDataSource.evict();
-                } finally {
-                    basicDataSource.setMinIdle(originalMinIdle);
+                dataSource.close();
+            } finally {
+                synchronized (issuedPools) {
+                    issuedPools.remove(dataSource);
                 }
-
-                log.info("DBCP credential updated. Idle connections evicted, active ones will be replaced on return.");
-            } catch (SQLException e) {
-                log.warn("Error during DBCP credential update: {}", e.getMessage(), e);
-                log.info("Credentials have been updated. New connections will use new credentials.");
-            } catch (Exception e) {
-            log.warn("Unexpected error during DBCP credential update: {}", e.getMessage(), e);
             }
         }
+
+        @Override
+        public boolean isHealthy(BasicDataSource dataSource) { return !dataSource.isClosed(); }
     }
 
 }

@@ -23,6 +23,11 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 import java.util.regex.Pattern;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+
+import com.tencentcloudapi.ssm.rotation.dialect.DatabaseTypes;
 
 /**
  * 数据库连接配置类
@@ -97,10 +102,42 @@ public class DbConfig {
     private String dbName;
 
     /**
-     * 额外的 JDBC 连接参数（可选）
-     * 例如：charset=utf8&useSSL=false
+     * 旧版 JDBC URL 查询参数，仅为 1.x 兼容保留。
+     * 新代码应使用 {@link #jdbcProperties}。
      */
+    @Deprecated
     private String paramStr;
+
+    /**
+     * Database dialect identifier. Defaults to {@code mysql} for compatibility.
+     *
+     * @since 1.1.0
+     */
+    @Builder.Default
+    private String databaseType = DatabaseTypes.MYSQL;
+
+    /**
+     * Structured JDBC driver properties. Credentials and endpoint properties
+     * cannot be overridden through this map.
+     *
+     * @since 1.1.0
+     */
+    @Builder.Default
+    private Map<String, String> jdbcProperties = new LinkedHashMap<>();
+
+    /**
+     * Preserves the public 1.0.2 all-arguments constructor descriptor.
+     */
+    public DbConfig(int connectTimeoutSeconds,
+                    int socketTimeoutSeconds,
+                    String secretName,
+                    String ipAddress,
+                    int port,
+                    String dbName,
+                    String paramStr) {
+        this(connectTimeoutSeconds, socketTimeoutSeconds, secretName, ipAddress, port,
+                dbName, paramStr, DatabaseTypes.MYSQL, new LinkedHashMap<String, String>());
+    }
 
     /**
      * 验证配置参数的有效性
@@ -146,6 +183,36 @@ public class DbConfig {
                     throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
                         "Dangerous JDBC parameter detected in paramStr: '" + dangerous 
                         + "'. This parameter is not allowed for security reasons");
+                }
+            }
+        }
+
+        if (databaseType == null || databaseType.trim().isEmpty()) {
+            databaseType = DatabaseTypes.MYSQL;
+        } else {
+            databaseType = databaseType.trim().toLowerCase(Locale.ROOT);
+        }
+        if (jdbcProperties == null) {
+            jdbcProperties = new LinkedHashMap<>();
+        }
+        for (Map.Entry<String, String> entry : jdbcProperties.entrySet()) {
+            String key = entry.getKey();
+            if (key == null || key.trim().isEmpty() || entry.getValue() == null) {
+                throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
+                        "jdbcProperties cannot contain null or empty keys/values");
+            }
+            String normalized = key.trim().toLowerCase(Locale.ROOT);
+            if ("user".equals(normalized) || "username".equals(normalized)
+                    || "password".equals(normalized) || "host".equals(normalized)
+                    || "port".equals(normalized) || "databasename".equals(normalized)) {
+                throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
+                        "jdbcProperties cannot override connection identity: " + key);
+            }
+            for (String dangerous : DANGEROUS_JDBC_PARAMS) {
+                if (dangerous.equalsIgnoreCase(key.trim())) {
+                    throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
+                            "Dangerous JDBC parameter detected in jdbcProperties: '" + dangerous
+                            + "'. This parameter is not allowed for security reasons");
                 }
             }
         }

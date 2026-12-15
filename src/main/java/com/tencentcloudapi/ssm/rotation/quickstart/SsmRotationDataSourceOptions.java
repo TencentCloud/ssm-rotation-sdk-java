@@ -22,6 +22,9 @@ import lombok.Builder;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /**
  * QuickStart / Auto-Configuration 共享的数据源配置模型
  */
@@ -46,14 +49,22 @@ public class SsmRotationDataSourceOptions {
     private String token;
     private String roleName;
     private String endpoint;
+    private String stsEndpoint;
 
     private String secretName;
     private String ipAddress;
 
+    /**
+     * Database port. Defaults to 3306 for 1.x compatibility; QuickStart and Spring auto-configuration
+     * replace it with the selected dialect's default port when no port is configured.
+     */
     @Builder.Default
     private int port = 3306;
 
     private String dbName;
+
+    /** @deprecated use {@link #jdbcProperties} for new integrations. */
+    @Deprecated
     private String paramStr;
 
     @Builder.Default
@@ -70,6 +81,48 @@ public class SsmRotationDataSourceOptions {
 
     @Builder.Default
     private DbcpOptions dbcp = DbcpOptions.builder().build();
+
+    @Builder.Default
+    private String databaseType = "mysql";
+
+    @Builder.Default
+    private Map<String, String> jdbcProperties = new LinkedHashMap<>();
+
+    @Builder.Default
+    private long drainTimeoutMs = 30000L;
+
+    @Builder.Default
+    private int validationTimeoutSeconds = 5;
+
+    /** Preserves the public 1.0.2 all-arguments constructor descriptor. */
+    public SsmRotationDataSourceOptions(SsmRotationPoolType poolType, long watchIntervalMs,
+                                        CredentialType credentialType, String region,
+                                        String secretId, String secretKey, String token,
+                                        String roleName, String endpoint, String secretName,
+                                        String ipAddress, int port, String dbName, String paramStr,
+                                        int connectTimeoutSeconds, int socketTimeoutSeconds,
+                                        DruidOptions druid, HikariOptions hikari, DbcpOptions dbcp) {
+        this(poolType, watchIntervalMs, credentialType, region, secretId, secretKey, token,
+                roleName, endpoint, null, secretName, ipAddress, port, dbName, paramStr,
+                connectTimeoutSeconds, socketTimeoutSeconds, druid, hikari, dbcp,
+                "mysql", new LinkedHashMap<String, String>(), 30000L, 5);
+    }
+
+    /** Preserves the public 1.1.0 all-arguments constructor descriptor. */
+    public SsmRotationDataSourceOptions(SsmRotationPoolType poolType, long watchIntervalMs,
+                                        CredentialType credentialType, String region,
+                                        String secretId, String secretKey, String token,
+                                        String roleName, String endpoint, String secretName,
+                                        String ipAddress, int port, String dbName, String paramStr,
+                                        int connectTimeoutSeconds, int socketTimeoutSeconds,
+                                        DruidOptions druid, HikariOptions hikari, DbcpOptions dbcp,
+                                        String databaseType, Map<String, String> jdbcProperties,
+                                        long drainTimeoutMs, int validationTimeoutSeconds) {
+        this(poolType, watchIntervalMs, credentialType, region, secretId, secretKey, token,
+                roleName, endpoint, null, secretName, ipAddress, port, dbName, paramStr,
+                connectTimeoutSeconds, socketTimeoutSeconds, druid, hikari, dbcp,
+                databaseType, jdbcProperties, drainTimeoutMs, validationTimeoutSeconds);
+    }
 
     @Getter
     @Builder
@@ -88,8 +141,8 @@ public class SsmRotationDataSourceOptions {
         private long timeBetweenEvictionRunsMillis = 60000L;
         @Builder.Default
         private long minEvictableIdleTimeMillis = 300000L;
-        @Builder.Default
-        private String validationQuery = "SELECT 1";
+        /** Validation SQL; {@code null} uses the database dialect default. */
+        private String validationQuery;
         @Builder.Default
         private boolean testWhileIdle = true;
         @Builder.Default
@@ -105,7 +158,7 @@ public class SsmRotationDataSourceOptions {
          * 扩展属性：用于设置 SDK 未显式暴露的 Druid 原生参数。
          * <p>key 为 Druid setter 方法名去掉 "set" 前缀后首字母小写的属性名，
          * 例如 "maxEvictableIdleTimeMillis"、"phyTimeoutMillis" 等。</p>
-         * <p>显式参数（如 maxActive、minIdle 等）优先级高于 extraProperties 中的同名配置。</p>
+         * <p>extraProperties 在显式参数（如 maxActive、minIdle 等）之后应用，同名配置以 extraProperties 为准。</p>
          */
         @Builder.Default
         private java.util.Map<String, Object> extraProperties = new java.util.LinkedHashMap<>();
@@ -126,8 +179,8 @@ public class SsmRotationDataSourceOptions {
         private long idleTimeout = 600000L;
         @Builder.Default
         private long maxLifetime = 1800000L;
-        @Builder.Default
-        private String connectionTestQuery = "SELECT 1";
+        /** Validation SQL; {@code null} uses the database dialect default. */
+        private String connectionTestQuery;
         @Builder.Default
         private String poolName = "SSM-Rotation-HikariPool";
 
@@ -160,8 +213,8 @@ public class SsmRotationDataSourceOptions {
         private long minEvictableIdleTimeMillis = 300000L;
         @Builder.Default
         private long softMinEvictableIdleTimeMillis = 120000L;
-        @Builder.Default
-        private String validationQuery = "SELECT 1";
+        /** Validation SQL; {@code null} uses the database dialect default. */
+        private String validationQuery;
         @Builder.Default
         private boolean testWhileIdle = true;
         @Builder.Default

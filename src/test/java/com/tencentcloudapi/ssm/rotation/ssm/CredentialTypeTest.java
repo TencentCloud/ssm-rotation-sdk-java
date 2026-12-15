@@ -12,7 +12,7 @@ public class CredentialTypeTest {
     @Test
     public void testEnumValues() {
         CredentialType[] values = CredentialType.values();
-        assertEquals(3, values.length);
+        assertEquals(4, values.length);
     }
 
     @Test
@@ -20,6 +20,7 @@ public class CredentialTypeTest {
         assertEquals(CredentialType.PERMANENT, CredentialType.valueOf("PERMANENT"));
         assertEquals(CredentialType.TEMPORARY, CredentialType.valueOf("TEMPORARY"));
         assertEquals(CredentialType.CAM_ROLE, CredentialType.valueOf("CAM_ROLE"));
+        assertEquals(CredentialType.OIDC, CredentialType.valueOf("OIDC"));
     }
 
     @Test(expected = IllegalArgumentException.class)

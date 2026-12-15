@@ -77,6 +77,8 @@ public final class SsmRotationDataSourceFactory {
                 .paramStr(options.getParamStr())
                 .connectTimeoutSeconds(options.getConnectTimeoutSeconds())
                 .socketTimeoutSeconds(options.getSocketTimeoutSeconds())
+                .databaseType(options.getDatabaseType())
+                .jdbcProperties(options.getJdbcProperties())
                 .build();
 
         SsmAccount ssmAccount = buildSsmAccount(options);
@@ -84,6 +86,8 @@ public final class SsmRotationDataSourceFactory {
                 .dbConfig(dbConfig)
                 .ssmServiceConfig(ssmAccount)
                 .watchChangeIntervalMs(options.getWatchIntervalMs())
+                .drainTimeoutMs(options.getDrainTimeoutMs())
+                .validationTimeoutSeconds(options.getValidationTimeoutSeconds())
                 .build();
         config.validate();
         return config;
@@ -97,6 +101,9 @@ public final class SsmRotationDataSourceFactory {
 
         SsmAccount account;
         switch (credentialType) {
+            case OIDC:
+                account = SsmAccount.withOidc(options.getRegion());
+                break;
             case CAM_ROLE:
                 account = SsmAccount.withCamRole(options.getRoleName(), options.getRegion());
                 break;
@@ -122,6 +129,9 @@ public final class SsmRotationDataSourceFactory {
 
         if (options.getEndpoint() != null && !options.getEndpoint().trim().isEmpty()) {
             account.withEndpoint(options.getEndpoint());
+        }
+        if (options.getStsEndpoint() != null && !options.getStsEndpoint().trim().isEmpty()) {
+            account.withStsEndpoint(options.getStsEndpoint());
         }
         account.validate();
         return account;

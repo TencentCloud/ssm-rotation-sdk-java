@@ -1,0 +1,75 @@
+{
+  "properties": [
+    {
+      "name": "ssm.rotation.allow-override",
+      "deprecation": {
+        "level": "warning",
+        "reason": "Not wired into auto-configuration; setting it has no effect."
+      }
+    },
+    {
+      "name": "ssm.rotation.datasource.bean-name",
+      "deprecation": {
+        "level": "warning",
+        "reason": "Not wired into auto-configuration; the bean is always named dataSource."
+      }
+    },
+    {
+      "name": "ssm.rotation.datasource.druid.k-n-o-w-n-f-i-e-l-d-s",
+      "deprecation": {
+        "level": "error",
+        "reason": "Internal compatibility method; this is not a bindable configuration property."
+      }
+    },
+    {
+      "name": "ssm.rotation.datasource.hikari.k-n-o-w-n-f-i-e-l-d-s",
+      "deprecation": {
+        "level": "error",
+        "reason": "Internal compatibility method; this is not a bindable configuration property."
+      }
+    },
+    {
+      "name": "ssm.rotation.datasource.dbcp.k-n-o-w-n-f-i-e-l-d-s",
+      "deprecation": {
+        "level": "error",
+        "reason": "Internal compatibility method; this is not a bindable configuration property."
+      }
+    }
+  ],
+  "hints": [
+    {
+      "name": "ssm.rotation.db.type",
+      "values": [
+        {
+          "value": "mysql",
+          "description": "MySQL built-in dialect."
+        },
+        {
+          "value": "postgresql",
+          "description": "PostgreSQL built-in dialect."
+        },
+        {
+          "value": "sqlserver",
+          "description": "Microsoft SQL Server built-in dialect."
+        }
+      ]
+    },
+    {
+      "name": "ssm.rotation.datasource.db.type",
+      "values": [
+        {
+          "value": "mysql",
+          "description": "MySQL built-in dialect."
+        },
+        {
+          "value": "postgresql",
+          "description": "PostgreSQL built-in dialect."
+        },
+        {
+          "value": "sqlserver",
+          "description": "Microsoft SQL Server built-in dialect."
+        }
+      ]
+    }
+  ]
+}

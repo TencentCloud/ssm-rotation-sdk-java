@@ -3,6 +3,7 @@ package com.tencentcloudapi.ssm.rotation.db;
 import com.tencentcloudapi.ssm.rotation.SsmRotationException;
 import com.tencentcloudapi.ssm.rotation.config.DbConfig;
 import com.tencentcloudapi.ssm.rotation.config.DynamicSecretRotationConfig;
+import com.tencentcloudapi.ssm.rotation.ssm.AccountSnapshot;
 import com.tencentcloudapi.ssm.rotation.ssm.DbAccount;
 import com.tencentcloudapi.ssm.rotation.ssm.SsmAccount;
 import com.tencentcloudapi.ssm.rotation.ssm.SsmRequester;
@@ -14,8 +15,13 @@ import java.lang.reflect.Method;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -395,6 +401,265 @@ public class DynamicSecretRotationDbTest {
             } finally {
                 rotationDb.close();
             }
+        }
+    }
+
+    @Test
+    public void testCandidateHandlerFailureDoesNotPublishAndVersionChangeTriggersRetry() throws Exception {
+        DbAccount sameAccount = new DbAccount("user_a", "pwd_a");
+        AccountSnapshot initial = new AccountSnapshot("v1", sameAccount, 1L);
+        AccountSnapshot candidate = new AccountSnapshot("v2", sameAccount, 2L);
+        MockExecutors executors = mockExecutors();
+        DynamicSecretRotationConfig config = validConfig(executors.watchScheduler, executors.listenerExecutor);
+
+        try (MockedConstruction<SsmRequester> ignored = mockConstruction(
+                SsmRequester.class,
+                (mock, context) -> when(mock.getCurrentAccountSnapshot("test-secret"))
+                        .thenReturn(initial, candidate, candidate))) {
+            DynamicSecretRotationDb rotationDb = new DynamicSecretRotationDb(config);
+            CredentialRotationHandler rejecting = (before, after, from, to) -> {
+                throw new SQLException("candidate rejected");
+            };
+            rotationDb.addCredentialRotationHandler(rejecting);
+
+            invokeWatch(rotationDb);
+            assertEquals("v1", rotationDb.getCurrentVersionId());
+            assertEquals(1, rotationDb.getHealthCheckResult().getWatchFailures());
+
+            rotationDb.removeCredentialRotationHandler(rejecting);
+            invokeWatch(rotationDb);
+            assertEquals("v2", rotationDb.getCurrentVersionId());
+            assertEquals("ssm:v2", rotationDb.getCurrentGenerationId());
+            rotationDb.close();
+        }
+    }
+
+    @Test
+    public void testHandlerRegisteredAfterWatcherRotationIsCaughtUp() throws Exception {
+        DbAccount account = new DbAccount("user_a", "pwd_a");
+        AccountSnapshot v1 = new AccountSnapshot("v1", account, 1L);
+        AccountSnapshot v2 = new AccountSnapshot("v2", account, 2L);
+        AccountSnapshot v3 = new AccountSnapshot("v3", account, 3L);
+        MockExecutors executors = mockExecutors();
+        DynamicSecretRotationConfig config = validConfig(executors.watchScheduler, executors.listenerExecutor);
+
+        try (MockedConstruction<SsmRequester> ignored = mockConstruction(
+                SsmRequester.class,
+                (mock, context) -> when(mock.getCurrentAccountSnapshot("test-secret"))
+                        .thenReturn(v1, v2, v3))) {
+            DynamicSecretRotationDb rotationDb = new DynamicSecretRotationDb(config);
+            // Rotation published while the pool for ssm:v1 is still being built.
+            invokeWatch(rotationDb);
+            assertEquals("ssm:v2", rotationDb.getCurrentGenerationId());
+
+            // Mirrors PoolGenerationManager: rejects switches whose source is not its active generation.
+            final List<String> poolGeneration = new ArrayList<String>();
+            poolGeneration.add("ssm:v1");
+            CredentialRotationHandler pool = (before, after, from, to) -> {
+                if (!poolGeneration.get(0).equals(from)) {
+                    throw new IllegalStateException("Pool generation changed while preparing candidate");
+                }
+                poolGeneration.set(0, to);
+            };
+            rotationDb.addCredentialRotationHandler(pool, "ssm:v1");
+            assertEquals("ssm:v2", poolGeneration.get(0));
+
+            invokeWatch(rotationDb);
+            assertEquals("ssm:v3", rotationDb.getCurrentGenerationId());
+            assertEquals("ssm:v3", poolGeneration.get(0));
+            assertEquals(0, rotationDb.getHealthCheckResult().getWatchFailures());
+
+            rotationDb.removeCredentialRotationHandler(pool);
+            CredentialRotationHandler rejecting = (before, after, from, to) -> {
+                throw new SQLException("candidate rejected");
+            };
+            try {
+                rotationDb.addCredentialRotationHandler(rejecting, "ssm:v1");
+                fail("Expected catch-up failure to reject registration");
+            } catch (IllegalStateException expected) {
+                assertTrue(expected.getMessage().contains("candidate rejected"));
+            }
+            assertFalse(rotationDb.removeCredentialRotationHandler(rejecting));
+            rotationDb.close();
+        }
+    }
+
+    @Test
+    public void testCurrentSnapshotStatePairsSnapshotWithItsGeneration() throws Exception {
+        AccountSnapshot v1 = new AccountSnapshot("v1", new DbAccount("user_a", "pwd_a"), 1L);
+        AccountSnapshot v2 = new AccountSnapshot("v2", new DbAccount("user_b", "pwd_b"), 2L);
+        MockExecutors executors = mockExecutors();
+        DynamicSecretRotationConfig config = validConfig(executors.watchScheduler, executors.listenerExecutor);
+
+        try (MockedConstruction<SsmRequester> ignored = mockConstruction(
+                SsmRequester.class,
+                (mock, context) -> when(mock.getCurrentAccountSnapshot("test-secret"))
+                        .thenReturn(v1, v2))) {
+            DynamicSecretRotationDb rotationDb = new DynamicSecretRotationDb(config);
+            try {
+                DynamicSecretRotationDb.SnapshotState before = rotationDb.getCurrentSnapshotState();
+                assertEquals("ssm:v1", before.getGenerationId());
+                assertEquals("user_a", before.getSnapshot().getAccount().getUserName());
+
+                invokeWatch(rotationDb);
+                DynamicSecretRotationDb.SnapshotState after = rotationDb.getCurrentSnapshotState();
+                assertEquals("ssm:v2", after.getGenerationId());
+                assertEquals("user_b", after.getSnapshot().getAccount().getUserName());
+                // A state read before the rotation stays self-consistent.
+                assertEquals("ssm:v1", before.getGenerationId());
+                assertEquals("user_a", before.getSnapshot().getAccount().getUserName());
+            } finally {
+                rotationDb.close();
+            }
+        }
+    }
+
+    @Test
+    public void testVersionIdsDistinguishAccountABARotationGenerations() throws Exception {
+        AccountSnapshot firstA = new AccountSnapshot("v1", new DbAccount("account_a", "pwd_a1"), 1L);
+        AccountSnapshot accountB = new AccountSnapshot("v2", new DbAccount("account_b", "pwd_b"), 2L);
+        AccountSnapshot secondA = new AccountSnapshot("v3", new DbAccount("account_a", "pwd_a2"), 3L);
+        MockExecutors executors = mockExecutors();
+        DynamicSecretRotationConfig config = validConfig(executors.watchScheduler, executors.listenerExecutor);
+
+        try (MockedConstruction<SsmRequester> ignored = mockConstruction(
+                SsmRequester.class,
+                (mock, context) -> when(mock.getCurrentAccountSnapshot("test-secret"))
+                        .thenReturn(firstA, accountB, secondA))) {
+            DynamicSecretRotationDb rotationDb = new DynamicSecretRotationDb(config);
+            List<RotationEvent> events = new ArrayList<RotationEvent>();
+            rotationDb.addRotationListener(events::add);
+            try {
+                assertEquals("ssm:v1", rotationDb.getCurrentGenerationId());
+
+                invokeWatch(rotationDb);
+                assertEquals("ssm:v2", rotationDb.getCurrentGenerationId());
+
+                invokeWatch(rotationDb);
+                assertEquals("ssm:v3", rotationDb.getCurrentGenerationId());
+                assertEquals("account_a", rotationDb.getCurrentUser());
+                assertEquals(2, events.size());
+                assertEquals("ssm:v1", events.get(0).getFromGenerationId());
+                assertEquals("ssm:v2", events.get(0).getToGenerationId());
+                assertEquals("ssm:v2", events.get(1).getFromGenerationId());
+                assertEquals("ssm:v3", events.get(1).getToGenerationId());
+            } finally {
+                rotationDb.close();
+            }
+        }
+    }
+
+    @Test
+    public void testConstructorFailure_doesNotShutdownCallerExecutors() throws Exception {
+        Exception[] failures = {
+                new SsmRotationException(SsmRotationException.ERROR_SSM, "ssm unavailable"),
+                new IllegalStateException("unexpected"),
+        };
+        for (Exception failure : failures) {
+            MockExecutors executors = mockExecutors();
+            DynamicSecretRotationConfig config = validConfig(executors.watchScheduler, executors.listenerExecutor);
+            try (MockedConstruction<SsmRequester> ignored = mockConstruction(
+                    SsmRequester.class,
+                    (mock, context) -> when(mock.getCurrentAccountSnapshot("test-secret")).thenThrow(failure))) {
+                try {
+                    new DynamicSecretRotationDb(config);
+                    fail("Expected constructor failure");
+                } catch (Exception expected) {
+                    assertSame(failure, expected);
+                }
+            }
+            verify(executors.listenerExecutor, never()).shutdownNow();
+            verify(executors.listenerExecutor, never()).shutdown();
+            verify(executors.watchScheduler, never()).shutdownNow();
+            verify(executors.watchScheduler, never()).shutdown();
+        }
+    }
+
+    @Test
+    public void testWatchInFlightDuringClose_doesNotRotate() throws Exception {
+        DbAccount account = new DbAccount("user_a", "pwd_a");
+        AccountSnapshot v1 = new AccountSnapshot("v1", account, 1L);
+        AccountSnapshot v2 = new AccountSnapshot("v2", account, 2L);
+        CountDownLatch fetchEntered = new CountDownLatch(1);
+        CountDownLatch releaseFetch = new CountDownLatch(1);
+        AtomicInteger fetches = new AtomicInteger();
+        MockExecutors executors = mockExecutors();
+        DynamicSecretRotationConfig config = validConfig(executors.watchScheduler, executors.listenerExecutor);
+
+        try (MockedConstruction<SsmRequester> ignored = mockConstruction(
+                SsmRequester.class,
+                (mock, context) -> when(mock.getCurrentAccountSnapshot("test-secret")).thenAnswer(invocation -> {
+                    if (fetches.incrementAndGet() == 1) {
+                        return v1;
+                    }
+                    fetchEntered.countDown();
+                    releaseFetch.await(5, TimeUnit.SECONDS);
+                    return v2;
+                }))) {
+            DynamicSecretRotationDb rotationDb = new DynamicSecretRotationDb(config);
+            AtomicInteger handlerCalls = new AtomicInteger();
+            rotationDb.addCredentialRotationHandler((before, after, from, to) -> handlerCalls.incrementAndGet());
+
+            ExecutorService watcher = Executors.newSingleThreadExecutor();
+            try {
+                Future<?> watching = watcher.submit(() -> {
+                    invokeWatch(rotationDb);
+                    return null;
+                });
+                assertTrue(fetchEntered.await(5, TimeUnit.SECONDS));
+                rotationDb.close();
+                releaseFetch.countDown();
+                watching.get(5, TimeUnit.SECONDS);
+            } finally {
+                releaseFetch.countDown();
+                watcher.shutdownNow();
+            }
+            assertEquals(0, handlerCalls.get());
+            assertEquals("ssm:v1", rotationDb.getCurrentGenerationId());
+        }
+    }
+
+    @Test
+    public void testCloseDuringReschedule_cancelsReplacementTask() throws Exception {
+        ScheduledExecutorService watchScheduler = mock(ScheduledExecutorService.class);
+        ScheduledFuture<?> initialFuture = mock(ScheduledFuture.class);
+        ScheduledFuture<?> replacementFuture = mock(ScheduledFuture.class);
+        CountDownLatch scheduleEntered = new CountDownLatch(1);
+        CountDownLatch releaseSchedule = new CountDownLatch(1);
+        AtomicInteger schedules = new AtomicInteger();
+        when(watchScheduler.scheduleWithFixedDelay(any(Runnable.class), anyLong(), anyLong(), eq(TimeUnit.MILLISECONDS)))
+                .thenAnswer(invocation -> {
+                    if (schedules.incrementAndGet() == 1) {
+                        return initialFuture;
+                    }
+                    scheduleEntered.countDown();
+                    releaseSchedule.await(5, TimeUnit.SECONDS);
+                    return replacementFuture;
+                });
+        when(watchScheduler.isShutdown()).thenReturn(false);
+        MockExecutors executors = mockExecutors();
+        DynamicSecretRotationConfig config = validConfig(watchScheduler, executors.listenerExecutor);
+
+        try (MockedConstruction<SsmRequester> ignored = mockConstruction(
+                SsmRequester.class,
+                (mock, context) -> when(mock.getCurrentAccountSnapshot("test-secret"))
+                        .thenReturn(new AccountSnapshot("v1", new DbAccount("u", "p"), 1L)))) {
+            DynamicSecretRotationDb rotationDb = new DynamicSecretRotationDb(config);
+            ExecutorService threads = Executors.newFixedThreadPool(2);
+            try {
+                Future<Boolean> rescheduling = threads.submit(
+                        () -> invokeRescheduleWatch(rotationDb, 2000, 2000, "test"));
+                assertTrue(scheduleEntered.await(5, TimeUnit.SECONDS));
+                Future<?> closing = threads.submit(rotationDb::close);
+                Thread.sleep(100);
+                releaseSchedule.countDown();
+                rescheduling.get(5, TimeUnit.SECONDS);
+                closing.get(5, TimeUnit.SECONDS);
+            } finally {
+                releaseSchedule.countDown();
+                threads.shutdownNow();
+            }
+            verify(replacementFuture).cancel(true);
         }
     }
 
