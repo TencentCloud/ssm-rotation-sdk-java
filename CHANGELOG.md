@@ -5,6 +5,66 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.1.1] - 2026-12-15
+
+### 新增
+
+- 新增 `OIDC` 认证类型，支持通过腾讯云 Java SDK 的 OIDC Provider 使用 TKE 风格的环境变量和 Token 文件获取、刷新角色临时凭据。
+- `SsmAccount.withOidc(region)`、QuickStart `.oidc()` 和 Spring Boot `credential.type: oidc` 支持选择 OIDC。
+- 支持为 `OIDC` 配置自定义 STS 接入点（`SsmAccount.withStsEndpoint`、QuickStart `.stsEndpoint`、Spring Boot `ssm.rotation.credential.sts-endpoint` 及环境变量 `TKE_STS_ENDPOINT`），解决无公网出口 Pod 访问 STS 超时问题。
+
+### 修复
+
+- 修复 `DynamicSecretRotationDb` 初始化快照与 watcher 竞态、关闭时并发重调度、过时 watcher 回滚问题，以及构造失败时误关闭调用方自定义 executor 的问题。
+- 修复连接池构建失败时的资源泄漏，隔离 HikariCP 模板配置防止跨代污染，修正 Druid 丢弃连接计数，优化 `PoolGenerationManager` 提前排空时的超时任务取消。
+- 修复 OIDC Token 文件内容首尾空白处理、异常根因保留，并为 SSM HTTP 客户端补充默认连接与读取超时配置；升级腾讯云 SDK 依赖至 `3.1.1510`。
+- 修复 Spring Boot 多数据源配置校验与清理、敏感字段 `toString`/日志脱敏、未配置端口时的方言默认端口回退及 SQL Server 认证错误码识别。
+
+### 兼容
+
+- 保留现有 `CAM_ROLE`、`TEMPORARY`、`PERMANENT` 认证入口及枚举顺序，保持与 `1.0.2` 的源码和二进制兼容。
+
+## [1.1.0] - 2026-08-28
+
+### 新增
+
+- 内置 MySQL、PostgreSQL、SQL Server 方言，支持 `DatabaseDialect` + `ServiceLoader` 扩展其他数据库
+- 新增 `DatabaseConnectionConfig`、`PoolConfig`、`RotationPolicy` 和推荐入口 `RotatingDataSource`
+- SSM 读取结果保留实际 `VersionId`，新增不包含账号密码的 `RotationEvent` / `RotationListener`
+- Spring Boot 与 QuickStart 支持 `databaseType`、结构化 `jdbcProperties`、候选验证和连接代排空配置
+
+### 变更
+
+- HikariCP、Druid、DBCP2 改为独立连接代轮转：候选池验证成功后原子切换，上一连接代排空后关闭
+- SDK 仅读取 `SSM_Current`；双账号 A/B 轮转不使用 `SSM_Previous`，也不提供账号回退
+- Druid 不再反射修改已初始化数据源，DBCP2 不再原地修改初始化后的账号密码
+- DBCP2 新增 `customBasicDataSourceFactory`，以公开工厂契约保留每代自定义连接属性，不读取池内部字段
+- PostgreSQL 与 SQL Server 驱动保持 `provided`，由使用方按数据库类型引入
+
+### 兼容
+
+- 保留 1.0.2 的 `DbConfig`、`DynamicSecretRotationConfig`、`SsmRotationDataSourceOptions` 构造器描述符
+- 旧 MySQL API、QuickStart 默认端口 3306 和三个连接池包装类继续可用
+- `CredentialChangeListener` 保留但已废弃，新代码应使用 `RotationListener`
+
+### 测试
+
+- 增加方言、认证错误分类、版本快照、候选失败不切换、连接代排空和公共 API 兼容测试
+- 增加 `ServiceLoader` 方言发现、注册冲突和 Spring 配置元数据打包测试
+- 增加 `japicmp` 兼容 profile，以 Maven Central `1.0.2` 为源码和二进制兼容门禁
+
+### 文档
+
+- README 补充三数据库完整配置、推荐配置模型、升级兼容和发布前验证说明
+- 新增 `1.0.x -> 1.1.0` 升级指南和第三方数据库方言扩展指南
+- 补充推荐 API、方言 SPI、轮转事件和账号快照 Javadoc
+- JAR 新增 Spring Boot 配置元数据和数据库类型 IDE 提示
+- Spring Boot Demo 改用三数据库通用验证 SQL，并补充轮转验收步骤
+
+### 构建
+
+- GPG 签名仅在 `release` profile 启用，普通 `install` 与示例构建不再依赖本机 GPG
+
 ## [1.0.2] - 2026-07-15
 
 ### 文档

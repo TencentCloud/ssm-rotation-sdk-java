@@ -19,23 +19,17 @@ package com.tencentcloudapi.ssm.rotation.db;
 import com.tencentcloudapi.ssm.rotation.ssm.DbAccount;
 
 /**
- * 凭据变更监听器
- * 
- * <p>当 SSM 凭据发生轮转时触发回调，可用于连接池等外部组件的凭据联动更新。</p>
- * 
- * <p>使用示例：</p>
- * <pre>{@code
- * rotationDb.addCredentialChangeListener((oldAccount, newAccount) -> {
- *     // 更新连接池的用户名密码
- *     dataSource.setUsername(newAccount.getUserName());
- *     dataSource.setPassword(newAccount.getPassword());
- * });
- * }</pre>
+ * Legacy credential change listener retained for 1.0.x compatibility.
+ *
+ * <p>It exposes account passwords and must not be used for new integrations.
+ * Managed pools use connection generations internally.</p>
  * 
  * @author tencentcloud
  * @since 1.0.0
+ * @deprecated use {@link RotationListener}, whose event contains no credentials
  */
 @FunctionalInterface
+@Deprecated
 public interface CredentialChangeListener {
 
     /**
@@ -44,8 +38,8 @@ public interface CredentialChangeListener {
      * <p><b>注意：</b>回调由 {@code DynamicSecretRotationDb} 的 credentialChangeExecutor 执行。
      * 默认是单线程异步执行器，也可由业务注入自定义执行器。回调实现应保证线程安全。</p>
      * 
-     * @param oldAccount 旧凭据（轮转前）
-     * @param newAccount 新凭据（轮转后）
+     * @param oldAccount account snapshot associated with the previous connection generation
+     * @param newAccount account snapshot associated with the current connection generation
      */
     void onCredentialChanged(DbAccount oldAccount, DbAccount newAccount);
 }

@@ -31,3 +31,7 @@ jobs:
 
       - name: Build and test
         run: mvn -B -ntp clean verify -Dgpg.skip=true
+
+      - name: Check 1.0.2 API compatibility
+        if: matrix.java == 17
+        run: mvn -B -ntp -Pcompatibility -DskipTests package

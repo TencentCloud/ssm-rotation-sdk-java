@@ -85,6 +85,9 @@ public class UnifiedDemoApplication {
     @Value("${ssm.db.ip:127.0.0.1}")
     private String dbIp;
 
+    @Value("${ssm.db.type:mysql}")
+    private String databaseType;
+
     @Value("${ssm.db.port:3306}")
     private int dbPort;
 
@@ -93,6 +96,12 @@ public class UnifiedDemoApplication {
 
     @Value("${ssm.watch-interval-ms:10000}")
     private long watchIntervalMs;
+
+    @Value("${ssm.rotation.drain-timeout-ms:30000}")
+    private long drainTimeoutMs;
+
+    @Value("${ssm.rotation.validation-timeout-seconds:5}")
+    private int validationTimeoutSeconds;
 
     @Value("${pool.max-size:20}")
     private int poolMaxSize;
@@ -159,7 +168,7 @@ public class UnifiedDemoApplication {
                 .ipAddress(dbIp)
                 .port(dbPort)
                 .dbName(dbName)
-                .paramStr("useSSL=false&characterEncoding=utf8")
+                .databaseType(databaseType)
                 .build();
 
         SsmAccount ssmAccount = buildSsmAccount(normalizedAuthMode);
@@ -167,6 +176,8 @@ public class UnifiedDemoApplication {
                 .dbConfig(dbConfig)
                 .ssmServiceConfig(ssmAccount)
                 .watchChangeIntervalMs(watchIntervalMs)
+                .drainTimeoutMs(drainTimeoutMs)
+                .validationTimeoutSeconds(validationTimeoutSeconds)
                 .build();
 
         if ("jdbc".equals(normalizedPoolMode)) {
@@ -293,11 +304,10 @@ public class UnifiedDemoApplication {
 
         try (Connection conn = acquireConnection()) {
             try (Statement stmt = conn.createStatement();
-                 ResultSet rs = stmt.executeQuery("SELECT 1 as test, NOW() as time")) {
+                 ResultSet rs = stmt.executeQuery("SELECT 1 AS test")) {
                 if (rs.next()) {
                     result.put("status", "SUCCESS");
                     result.put("queryResult", rs.getInt("test"));
-                    result.put("serverTime", rs.getString("time"));
                 }
             }
         } catch (Exception e) {

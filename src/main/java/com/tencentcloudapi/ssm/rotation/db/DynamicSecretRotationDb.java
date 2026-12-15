@@ -3,22 +3,16 @@
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *    http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
  */
 
 package com.tencentcloudapi.ssm.rotation.db;
 
 import com.tencentcloudapi.ssm.rotation.SsmRotationException;
-import com.tencentcloudapi.ssm.rotation.config.DbConfig;
+import com.tencentcloudapi.ssm.rotation.config.DatabaseConnectionConfig;
 import com.tencentcloudapi.ssm.rotation.config.DynamicSecretRotationConfig;
+import com.tencentcloudapi.ssm.rotation.dialect.DatabaseDialect;
+import com.tencentcloudapi.ssm.rotation.dialect.DatabaseDialectRegistry;
+import com.tencentcloudapi.ssm.rotation.ssm.AccountSnapshot;
 import com.tencentcloudapi.ssm.rotation.ssm.CredentialType;
 import com.tencentcloudapi.ssm.rotation.ssm.DbAccount;
 import com.tencentcloudapi.ssm.rotation.ssm.SsmRequester;
@@ -26,9 +20,14 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.Base64;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -42,399 +41,577 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 动态凭据轮转数据库连接工厂
- * 
- * <p>核心功能：</p>
- * <ul>
- *   <li>后台自动监控 SSM 凭据变化</li>
- *   <li>使用最新凭据创建数据库连接</li>
- * </ul>
+ * Dynamic database connection factory backed by the SSM current version.
  *
- * <p><b>注意：</b>本类不维护连接池，每次 {@code getConnection()} 创建新物理连接。
- * 高并发场景建议配合 HikariCP 等连接池使用。</p>
- * 
- * @author tencentcloud
+ * <p>JDBC behavior is provided by a {@link DatabaseDialect}. Managed pools use
+ * the synchronous rotation handler to validate a candidate generation before
+ * it becomes current.</p>
+ *
  * @since 1.0.0
  */
 @Slf4j
 public class DynamicSecretRotationDb implements AutoCloseable {
 
-    private static final String MYSQL_DRIVER = "com.mysql.cj.jdbc.Driver";
-    private static final String JDBC_URL_PREFIX = "jdbc:mysql://";
+    private static final String SSM_CURRENT_VERSION = "SSM_Current";
     private static final int MAX_WATCH_FAILURES = 5;
-    
-    /**
-     * Watcher 连续失败时的最大退避间隔（毫秒），默认 5 分钟
-     */
     private static final long MAX_BACKOFF_INTERVAL_MS = 300_000;
-
-    /**
-     * MySQL 认证相关的错误码
-     * 1045: Access denied for user
-     * 1044: Access denied for user to database
-     * 1698: Access denied (auth_socket plugin)
-     */
-    private static final int[] AUTH_ERROR_CODES = {1045, 1044, 1698};
+    private static final byte[] GENERATION_KEY = createGenerationKey();
 
     private final DynamicSecretRotationConfig config;
     private final SsmRequester ssmRequester;
+    private final DatabaseConnectionConfig connectionConfig;
+    private final DatabaseDialect databaseDialect;
     private final ScheduledExecutorService configuredWatchScheduler;
     private final ExecutorService credentialChangeExecutor;
     private final boolean ownsCredentialChangeExecutor;
     private final long baseWatchIntervalMs;
     private final Object watchRescheduleLock = new Object();
-    private volatile DbAccount currentAccount;
+    private final Object credentialLock = new Object();
+    private final AtomicInteger watchFailures = new AtomicInteger(0);
+    private final List<CredentialChangeListener> listeners = new CopyOnWriteArrayList<CredentialChangeListener>();
+    private final List<RotationListener> rotationListeners = new CopyOnWriteArrayList<RotationListener>();
+    private final CopyOnWriteArrayList<CredentialRotationHandler> rotationHandlers =
+            new CopyOnWriteArrayList<CredentialRotationHandler>();
+
+    private volatile SnapshotState currentState;
     private ScheduledExecutorService scheduler;
-    private volatile boolean ownsWatchScheduler = false;
+    private volatile boolean ownsWatchScheduler;
     private volatile ScheduledFuture<?> watchFuture;
     private volatile long currentWatchIntervalMs;
-    private volatile boolean closed = false;
+    private volatile boolean closed;
+    private volatile String lastError;
 
-    /**
-     * 凭据更新锁，用于保护 currentAccount 的原子更新
-     * 同时用于合并多线程的凭据刷新请求（避免惊群效应）
-     */
-    private final Object credentialLock = new Object();
-
-    // 健康状态
-    private final AtomicInteger watchFailures = new AtomicInteger(0);
-    private volatile String lastError = null;
-
-    /**
-     * 凭据变更监听器列表，使用 CopyOnWriteArrayList 保证线程安全
-     */
-    private final List<CredentialChangeListener> listeners = new CopyOnWriteArrayList<>();
-
-    /**
-     * 构造函数
-     *
-     * @param config 动态凭据轮转配置
-     * @throws SsmRotationException 当初始化失败时抛出
-     */
     public DynamicSecretRotationDb(DynamicSecretRotationConfig config) throws SsmRotationException {
         if (config == null) {
             throw new SsmRotationException(SsmRotationException.ERROR_CONFIG, "config cannot be null");
         }
         config.validate();
         this.config = config;
+        this.connectionConfig = DatabaseConnectionConfig.from(config.getDbConfig());
+        this.databaseDialect = new DatabaseDialectRegistry().require(connectionConfig.getDatabaseType());
         this.configuredWatchScheduler = config.getWatchScheduler();
         this.baseWatchIntervalMs = config.getWatchChangeIntervalMs();
-        this.currentWatchIntervalMs = this.baseWatchIntervalMs;
-        
-        // 创建实例级别的 SsmRequester，支持多实例场景
+        this.currentWatchIntervalMs = baseWatchIntervalMs;
         this.ssmRequester = new SsmRequester(config.getSsmServiceConfig());
-        
-        // 临时凭据类型警告
-        if (config.getSsmServiceConfig().getCredentialType() == CredentialType.TEMPORARY) {
-            log.warn("Using TEMPORARY credential type. The SDK will NOT auto-refresh temporary credentials. "
-                    + "Please ensure your application handles credential renewal before expiration.");
-        }
-        
-        // 加载 MySQL 驱动
-        try {
-            Class.forName(MYSQL_DRIVER);
-        } catch (ClassNotFoundException e) {
-            throw new SsmRotationException(SsmRotationException.ERROR_DB_DRIVER, "MySQL driver not found", e);
-        }
 
-        // 初始化凭据监听回调执行器（默认单线程异步执行，避免阻塞 watcher）
+        if (config.getSsmServiceConfig().getCredentialType() == CredentialType.TEMPORARY) {
+            log.warn("Using TEMPORARY SSM credentials; the application must renew them before expiration");
+        }
+        loadDriver();
+
         ExecutorService configuredExecutor = config.getCredentialChangeExecutor();
-        if (configuredExecutor != null) {
-            this.credentialChangeExecutor = configuredExecutor;
-            this.ownsCredentialChangeExecutor = false;
-        } else {
+        if (configuredExecutor == null) {
             String secretName = config.getDbConfig().getSecretName();
             this.credentialChangeExecutor = Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "SSM-Listener-" + secretName);
-                t.setDaemon(true);
-                return t;
+                Thread thread = new Thread(r, "SSM-Listener-" + secretName);
+                thread.setDaemon(true);
+                return thread;
             });
             this.ownsCredentialChangeExecutor = true;
+        } else {
+            this.credentialChangeExecutor = configuredExecutor;
+            this.ownsCredentialChangeExecutor = false;
         }
 
-        // 初始获取凭据
         try {
-            this.currentAccount = fetchAccount();
-        } catch (SsmRotationException e) {
-            // 构造函数失败，清理已创建的线程池资源
-            closeCredentialChangeExecutorQuietly();
-            throw e;
-        }
-        log.info("Initialized with account: {}", currentAccount.getUserName());
-
-        // 启动凭据监控
-        try {
+            AccountSnapshot initial = fetchAccountSnapshot();
+            this.currentState = new SnapshotState(initial, generationId(initial));
             startWatcher();
-        } catch (SsmRotationException e) {
-            // 构造函数失败，清理已创建的线程池资源
-            closeCredentialChangeExecutorQuietly();
+        } catch (SsmRotationException | RuntimeException | Error e) {
+            // close() only shuts down executors created by this instance, never caller-supplied ones.
+            close();
             throw e;
         }
+        log.info("Initialized database rotation, type={}, secret={}, generation={}",
+                databaseDialect.id(), config.getDbConfig().getSecretName(), currentState.generationId);
     }
 
-    /**
-     * 获取数据库连接
-     *
-     * <p><b>注意：</b>每次调用创建新物理连接，使用后务必调用 {@code close()} 释放。</p>
-     * 
-     * <p><b>自动刷新机制：</b>当连接因认证失败时（如凭据已轮转），SDK 会自动从 SSM 获取最新凭据并重试连接。
-     * 多线程并发遇到认证失败时，只会发起一次 SSM API 刷新请求（避免惊群效应）。</p>
-     *
-     * @return 当前有效的数据库连接
-     * @throws SQLException 如果连接创建失败
-     */
     public Connection getConnection() throws SQLException {
-        if (closed) {
-            throw new SQLException("DynamicSecretRotationDb is closed");
-        }
-        
-        // currentAccount 是 volatile 字段，直接读取即可保证可见性
-        DbAccount account = this.currentAccount;
-        
+        ensureOpen();
+        SnapshotState failedState = currentState;
         try {
-            return createConnection(account);
-        } catch (SQLException e) {
-            // 如果是认证错误，尝试刷新凭据后重试
-            if (isAuthenticationError(e)) {
-                log.warn("Connection failed due to authentication error (errorCode={}), refreshing credential...", 
-                        e.getErrorCode());
-                return retryWithRefreshedCredential(e, account);
+            return createConnection(failedState.snapshot.getAccount());
+        } catch (SQLException exception) {
+            if (!isAuthenticationFailure(exception)) {
+                throw exception;
             }
-            throw e;
+            refreshOnAuthenticationFailure(exception, failedState.generationId);
+            return createConnection(currentState.snapshot.getAccount());
         }
     }
-    
-    /**
-     * 刷新凭据后重试连接
-     * 
-     * <p>使用 synchronized + double-check 机制合并多线程的刷新请求：
-     * 通过比较失败快照与当前凭据，判断是否已被其他线程刷新，避免重复尝试旧凭据连接。</p>
-     */
-    private Connection retryWithRefreshedCredential(SQLException originalException,
-                                                    DbAccount failedAccountSnapshot) throws SQLException {
-        DbAccount accountForRetry;
-        DbAccount oldAccountForNotify = null;
-        DbAccount newAccountForNotify = null;
 
+    /**
+     * Refreshes a failed generation once. Concurrent failures are coalesced.
+     *
+     * @return true when another or newly fetched generation can be retried
+     * @since 1.1.0
+     */
+    public boolean refreshOnAuthenticationFailure(SQLException originalException,
+                                                  String failedGenerationId) throws SQLException {
+        RotationTransition transition;
         synchronized (credentialLock) {
-            // Double-check: 检查凭据是否已被其他线程刷新（避免额外旧凭据连接尝试）
-            DbAccount current = this.currentAccount;
-            if (isCredentialChanged(failedAccountSnapshot, current)) {
-                log.debug("Credential already refreshed by another thread, reusing current credential");
-                accountForRetry = current;
-            } else {
-                try {
-                    log.info("Refreshing credential from SSM...");
-                    DbAccount newAccount = fetchAccount();
-
-                    if (isCredentialChanged(current, newAccount)) {
-                        log.info("Credential refreshed: {} -> {}, retrying connection...",
-                                current.getUserName(), newAccount.getUserName());
-                        oldAccountForNotify = this.currentAccount;
-                        this.currentAccount = newAccount;
-                        newAccountForNotify = newAccount;
-                        accountForRetry = newAccount;
-                    } else {
-                        // 凭据没变化，说明不是凭据轮转问题，抛出原始异常
-                        log.warn("Credential unchanged after refresh, authentication error may have other causes");
-                        throw originalException;
-                    }
-                } catch (SsmRotationException e) {
-                    log.error("Failed to refresh credential from SSM: {}", e.getMessage());
-                    SQLException sqlEx = new SQLException(
-                            "Authentication failed and credential refresh also failed: " + e.getMessage(),
-                            originalException);
-                    sqlEx.addSuppressed(e);
-                    throw sqlEx;
-                }
-            }
-        }
-
-        if (oldAccountForNotify != null) {
-            notifyCredentialChanged(oldAccountForNotify, newAccountForNotify);
-        }
-
-        // 在锁外执行数据库连接，避免网络 I/O 长时间持有 credentialLock
-        return createConnection(accountForRetry);
-    }
-    
-    /**
-     * 使用指定凭据创建数据库连接
-     */
-    private Connection createConnection(DbAccount account) throws SQLException {
-        DbConfig dbConfig = config.getDbConfig();
-
-        Properties props = new Properties();
-        props.setProperty("user", account.getUserName());
-        props.setProperty("password", account.getPassword());
-        props.setProperty("connectTimeout", String.valueOf(dbConfig.getConnectTimeoutSeconds() * 1000));
-        props.setProperty("socketTimeout", String.valueOf(dbConfig.getSocketTimeoutSeconds() * 1000));
-
-        return DriverManager.getConnection(buildJdbcUrl(), props);
-    }
-    
-    /**
-     * 判断是否是认证相关的错误
-     * 
-     * <p>仅通过 MySQL 错误码和精确的错误消息匹配来判断，避免误判。</p>
-     * 
-     * @param e SQL 异常
-     * @return 如果是认证错误返回 true
-     */
-    private boolean isAuthenticationError(SQLException e) {
-        int errorCode = e.getErrorCode();
-        for (int authCode : AUTH_ERROR_CODES) {
-            if (errorCode == authCode) {
+            ensureOpen();
+            SnapshotState current = currentState;
+            if (!current.generationId.equals(failedGenerationId)) {
                 return true;
             }
-        }
-        
-        // 仅在 errorCode 为 0 时检查消息（某些驱动可能不设置 errorCode）
-        // 移除了过于宽泛的 "password" 匹配，避免误将密码过期等问题当做凭据轮转处理
-        if (errorCode == 0) {
-            String message = e.getMessage();
-            if (message != null) {
-                String lowerMsg = message.toLowerCase();
-                return lowerMsg.contains("access denied")
-                       || lowerMsg.contains("authentication failed");
-            }
-        }
-        return false;
-    }
-
-    /**
-     * 关闭连接工厂
-     */
-    @Override
-    public synchronized void close() {
-        if (closed) {
-            return;
-        }
-        closed = true;
-
-        if (watchFuture != null) {
-            // 使用 cancel(true) 允许中断正在执行的任务（如 SSM API 网络 I/O），
-            // 确保 close() 后 Watcher 线程能及时停止，避免 Spring Boot 热重启等场景下的线程泄漏
-            watchFuture.cancel(true);
-        }
-
-        if (scheduler != null && !scheduler.isShutdown()) {
-            if (ownsWatchScheduler) {
-                scheduler.shutdown();
-                try {
-                    if (!scheduler.awaitTermination(5, TimeUnit.SECONDS)) {
-                        scheduler.shutdownNow();
-                    }
-                } catch (InterruptedException e) {
-                    scheduler.shutdownNow();
-                    Thread.currentThread().interrupt();
-                }
-            } else {
-                log.debug("Skip shutting down externally managed watchScheduler");
-            }
-        }
-
-        if (ownsCredentialChangeExecutor && credentialChangeExecutor != null
-                && !credentialChangeExecutor.isShutdown()) {
-            credentialChangeExecutor.shutdown();
             try {
-                if (!credentialChangeExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
-                    credentialChangeExecutor.shutdownNow();
-                }
-            } catch (InterruptedException e) {
-                credentialChangeExecutor.shutdownNow();
-                Thread.currentThread().interrupt();
+                transition = prepareAndPublish(fetchAccountSnapshot(), RotationTrigger.AUTH_FAILURE);
+            } catch (SsmRotationException e) {
+                SQLException refreshFailure = new SQLException(
+                        "Authentication failed and credential refresh also failed: " + e.getMessage(),
+                        originalException);
+                refreshFailure.addSuppressed(e);
+                throw refreshFailure;
+            } catch (Exception e) {
+                SQLException switchFailure = new SQLException(
+                        "Authentication failed and candidate generation was rejected: " + e.getMessage(),
+                        originalException);
+                switchFailure.addSuppressed(e);
+                throw switchFailure;
+            }
+            if (transition == null) {
+                throw originalException;
             }
         }
-        log.info("DynamicSecretRotationDb closed");
+        notifyRotation(transition);
+        return true;
     }
 
-    // ==================== 健康检查 ====================
-
-    /**
-     * 检查服务是否健康
-     * 
-     * @return 健康返回 true
-     */
-    public boolean isHealthy() {
-        return !closed && watchFailures.get() < MAX_WATCH_FAILURES;
+    public boolean isAuthenticationFailure(SQLException exception) {
+        return databaseDialect.isAuthenticationFailure(exception);
     }
 
-    /**
-     * 获取健康检查详情
-     *
-     * @return 健康检查结果
-     */
-    public HealthCheckResult getHealthCheckResult() {
-        return new HealthCheckResult(isHealthy(), closed, currentAccount != null ? currentAccount.getUserName() : null,
-                watchFailures.get(), lastError);
+    public String buildJdbcUrl() {
+        try {
+            return databaseDialect.buildJdbcUrl(connectionConfig);
+        } catch (SsmRotationException e) {
+            throw new IllegalStateException("Cannot build JDBC URL: " + e.getMessage(), e);
+        }
     }
 
-    /**
-     * 获取当前用户名（用于监控轮转）
-     *
-     * @return 当前凭据用户名
-     */
-    public String getCurrentUser() {
-        return currentAccount != null ? currentAccount.getUserName() : null;
+    public Properties buildConnectionProperties(DbAccount account) throws SsmRotationException {
+        return databaseDialect.buildConnectionProperties(connectionConfig, account);
     }
 
-    /**
-     * 获取当前数据库凭据（用户名和密码）
-     * 
-     * <p>可用于连接池等外部组件获取初始凭据。返回的是当前凭据的快照副本，
-     * 后续凭据轮转不会影响已返回的对象。</p>
-     *
-     * @return 当前凭据的副本，包含用户名和密码；如果尚未初始化则返回 null
-     * @since 1.0.0
-     */
-    public DbAccount getCurrentAccount() {
-        DbAccount account = this.currentAccount;
-        if (account == null) {
+    public DatabaseDialect getDatabaseDialect() {
+        return databaseDialect;
+    }
+
+    public String getDefaultValidationQuery() {
+        return databaseDialect.defaultValidationQuery();
+    }
+
+    public String getCurrentVersionId() {
+        SnapshotState state = currentState;
+        return state == null ? null : state.snapshot.getVersionId();
+    }
+
+    public String getCurrentGenerationId() {
+        SnapshotState state = currentState;
+        return state == null ? null : state.generationId;
+    }
+
+    public AccountSnapshot getCurrentAccountSnapshot() {
+        SnapshotState state = currentState;
+        if (state == null) {
             return null;
         }
-        // 返回副本，避免外部修改影响内部状态
-        return new DbAccount(account.getUserName(), account.getPassword());
+        AccountSnapshot snapshot = state.snapshot;
+        return new AccountSnapshot(snapshot.getVersionId(), snapshot.getAccount(), snapshot.getFetchedAtEpochMs());
     }
 
-    // ==================== 凭据变更监听器 ====================
-
     /**
-     * 注册凭据变更监听器
-     * 
-     * <p>当 SSM 凭据发生轮转时，所有已注册的监听器会通过 credentialChangeExecutor 异步回调。
-     * 默认使用单线程执行器；如注入自定义执行器，由业务方负责其并发与生命周期管理。</p>
-     *
-     * @param listener 凭据变更监听器，不能为 null
-     * @throws IllegalArgumentException 如果 listener 为 null
-     * @since 1.0.0
+     * Returns the current snapshot and its generation id from a single read, so they always belong
+     * to the same rotation. Managed pool builders must use this instead of calling
+     * {@link #getCurrentAccountSnapshot()} and {@link #getCurrentGenerationId()} separately.
      */
+    public SnapshotState getCurrentSnapshotState() {
+        SnapshotState state = currentState;
+        if (state == null) {
+            return null;
+        }
+        AccountSnapshot snapshot = state.snapshot;
+        return new SnapshotState(new AccountSnapshot(snapshot.getVersionId(), snapshot.getAccount(),
+                snapshot.getFetchedAtEpochMs()), state.generationId);
+    }
+
+    public DbAccount getCurrentAccount() {
+        AccountSnapshot snapshot = getCurrentAccountSnapshot();
+        return snapshot == null ? null : snapshot.getAccount();
+    }
+
+    public String getCurrentUser() {
+        DbAccount account = getCurrentAccount();
+        return account == null ? null : account.getUserName();
+    }
+
     public void addCredentialChangeListener(CredentialChangeListener listener) {
         if (listener == null) {
             throw new IllegalArgumentException("listener cannot be null");
         }
         listeners.add(listener);
-        log.debug("CredentialChangeListener added, total listeners: {}", listeners.size());
     }
 
-    /**
-     * 移除凭据变更监听器
-     *
-     * @param listener 要移除的监听器
-     * @return 如果成功移除返回 true
-     * @since 1.0.0
-     */
     public boolean removeCredentialChangeListener(CredentialChangeListener listener) {
-        boolean removed = listeners.remove(listener);
-        if (removed) {
-            log.debug("CredentialChangeListener removed, total listeners: {}", listeners.size());
+        return listeners.remove(listener);
+    }
+
+    public void addRotationListener(RotationListener listener) {
+        if (listener == null) {
+            throw new IllegalArgumentException("listener cannot be null");
         }
-        return removed;
+        rotationListeners.add(listener);
+    }
+
+    public boolean removeRotationListener(RotationListener listener) {
+        return rotationListeners.remove(listener);
+    }
+
+    /** Registers the single managed pool associated with this rotation factory. */
+    public void addCredentialRotationHandler(CredentialRotationHandler handler) {
+        if (handler == null) {
+            throw new IllegalArgumentException("handler cannot be null");
+        }
+        synchronized (credentialLock) {
+            if (!rotationHandlers.isEmpty() && !rotationHandlers.contains(handler)) {
+                throw new IllegalStateException("Only one managed rotation handler is supported per instance");
+            }
+            rotationHandlers.addIfAbsent(handler);
+        }
     }
 
     /**
-     * 健康检查结果
+     * Registers a managed pool built from {@code handlerGenerationId}. The watcher starts before the pool
+     * is registered, so a rotation published in that window is caught up here under the same lock;
+     * otherwise every later switch would be rejected by the stale generation check.
      */
+    void addCredentialRotationHandler(CredentialRotationHandler handler, String handlerGenerationId) {
+        synchronized (credentialLock) {
+            SnapshotState current = currentState;
+            if (handler != null && !current.generationId.equals(handlerGenerationId)) {
+                log.info("Catching up pool generation before registration, from={}, to={}",
+                        handlerGenerationId, current.generationId);
+                try {
+                    // The handler's original snapshot is not tracked here; managed pools only use the candidate.
+                    handler.prepareAndSwitch(null, current.snapshot, handlerGenerationId, current.generationId);
+                } catch (Exception e) {
+                    throw new IllegalStateException("Failed to catch up pool generation from "
+                            + handlerGenerationId + " to " + current.generationId + ": " + e.getMessage(), e);
+                }
+            }
+            addCredentialRotationHandler(handler);
+        }
+    }
+
+    public boolean removeCredentialRotationHandler(CredentialRotationHandler handler) {
+        return rotationHandlers.remove(handler);
+    }
+
+    public boolean isHealthy() {
+        return !closed && watchFailures.get() < MAX_WATCH_FAILURES;
+    }
+
+    public HealthCheckResult getHealthCheckResult() {
+        return new HealthCheckResult(isHealthy(), closed, getCurrentUser(), watchFailures.get(), lastError);
+    }
+
+    private Connection createConnection(DbAccount account) throws SQLException {
+        try {
+            return DriverManager.getConnection(buildJdbcUrl(), buildConnectionProperties(account));
+        } catch (SsmRotationException e) {
+            throw new SQLException("Cannot build database connection properties: " + e.getMessage(), e);
+        }
+    }
+
+    private void loadDriver() throws SsmRotationException {
+        try {
+            Class.forName(databaseDialect.driverClassName());
+        } catch (ClassNotFoundException e) {
+            throw new SsmRotationException(SsmRotationException.ERROR_DB_DRIVER,
+                    "JDBC driver not found for databaseType=" + databaseDialect.id()
+                            + ": " + databaseDialect.driverClassName(), e);
+        }
+    }
+
+    private AccountSnapshot fetchAccountSnapshot() throws SsmRotationException {
+        String secretName = config.getDbConfig().getSecretName();
+        AccountSnapshot snapshot = ssmRequester.getCurrentAccountSnapshot(secretName);
+        // Keeps construction-mocked 1.0.x integrations and tests source-compatible.
+        if (snapshot == null) {
+            DbAccount account = ssmRequester.getCurrentAccount(secretName);
+            if (account != null) {
+                snapshot = new AccountSnapshot(null, account, System.currentTimeMillis());
+            }
+        }
+        if (snapshot == null) {
+            throw new SsmRotationException(SsmRotationException.ERROR_SSM,
+                    "SSM returned an empty account snapshot");
+        }
+        return snapshot;
+    }
+
+    private RotationTransition prepareAndPublish(AccountSnapshot candidate,
+                                                 RotationTrigger trigger) throws Exception {
+        SnapshotState current = currentState;
+        if (!hasChanged(current.snapshot, candidate)) {
+            return null;
+        }
+        long startedAt = System.currentTimeMillis();
+        String candidateGenerationId = generationId(candidate);
+        for (CredentialRotationHandler handler : rotationHandlers) {
+            handler.prepareAndSwitch(current.snapshot, candidate,
+                    current.generationId, candidateGenerationId);
+        }
+        SnapshotState next = new SnapshotState(candidate, candidateGenerationId);
+        currentState = next;
+        return new RotationTransition(current, next, trigger, startedAt,
+                System.currentTimeMillis() - startedAt);
+    }
+
+    private void startWatcher() throws SsmRotationException {
+        String secretName = config.getDbConfig().getSecretName();
+        if (configuredWatchScheduler == null) {
+            scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread thread = new Thread(r, "SSM-Watcher-" + secretName);
+                thread.setDaemon(true);
+                return thread;
+            });
+            ownsWatchScheduler = true;
+        } else {
+            scheduler = configuredWatchScheduler;
+            ownsWatchScheduler = false;
+        }
+        long initialDelay = ThreadLocalRandom.current().nextLong(baseWatchIntervalMs);
+        scheduleWatchOrThrow(initialDelay, baseWatchIntervalMs);
+        log.info("Watcher started for secret={}, intervalMs={}", secretName, baseWatchIntervalMs);
+    }
+
+    private void watch() {
+        if (closed) {
+            return;
+        }
+        try {
+            SnapshotState observedBeforeFetch = currentState;
+            AccountSnapshot candidate = fetchAccountSnapshot();
+            RotationTransition transition;
+            synchronized (credentialLock) {
+                if (closed || currentState != observedBeforeFetch) {
+                    return;
+                }
+                transition = prepareAndPublish(candidate, RotationTrigger.WATCHER);
+            }
+            if (transition != null) {
+                notifyRotation(transition);
+            }
+            int previousFailures = watchFailures.getAndSet(0);
+            lastError = null;
+            if (previousFailures > 0 && currentWatchIntervalMs > baseWatchIntervalMs) {
+                rescheduleWatch(baseWatchIntervalMs, baseWatchIntervalMs, "watch-recovered");
+            }
+        } catch (Exception e) {
+            int failures = watchFailures.incrementAndGet();
+            lastError = e.getMessage();
+            if (failures >= MAX_WATCH_FAILURES) {
+                long multiplier = 1L << Math.min(failures - MAX_WATCH_FAILURES, 5);
+                long backoff = Math.min(baseWatchIntervalMs * multiplier, MAX_BACKOFF_INTERVAL_MS);
+                log.error("Watch failed {} times, next interval={}ms: {}", failures, backoff, e.getMessage());
+                if (backoff > currentWatchIntervalMs) {
+                    rescheduleWatch(backoff, backoff, "watch-failure-backoff");
+                }
+            } else {
+                log.warn("Watch failed ({}/{}): {}", failures, MAX_WATCH_FAILURES, e.getMessage());
+            }
+        }
+    }
+
+    private void notifyRotation(RotationTransition transition) {
+        DbAccount previous = transition.previous.snapshot.getAccount();
+        DbAccount current = transition.current.snapshot.getAccount();
+        RotationEvent event = new RotationEvent(
+                config.getDbConfig().getSecretName(), databaseDialect.id(),
+                transition.previous.generationId, transition.current.generationId,
+                transition.trigger, transition.startedAtEpochMs, transition.durationMs);
+        log.info("Database credential generation switched, type={}, trigger={}, from={}, to={}",
+                databaseDialect.id(), transition.trigger,
+                transition.previous.generationId, transition.current.generationId);
+        for (CredentialChangeListener listener : listeners) {
+            submitListener(() -> listener.onCredentialChanged(previous, current));
+        }
+        for (RotationListener listener : rotationListeners) {
+            submitListener(() -> listener.onRotated(event));
+        }
+    }
+
+    private void submitListener(Runnable callback) {
+        Runnable guarded = () -> {
+            try {
+                callback.run();
+            } catch (Exception e) {
+                log.warn("Rotation listener failed: {}", e.getMessage(), e);
+            }
+        };
+        try {
+            credentialChangeExecutor.execute(guarded);
+        } catch (RejectedExecutionException e) {
+            if (!closed) {
+                guarded.run();
+            }
+        }
+    }
+
+    private void scheduleWatchOrThrow(long initialDelayMs, long intervalMs) throws SsmRotationException {
+        try {
+            watchFuture = scheduler.scheduleWithFixedDelay(this::watch,
+                    initialDelayMs, intervalMs, TimeUnit.MILLISECONDS);
+            currentWatchIntervalMs = intervalMs;
+        } catch (RejectedExecutionException e) {
+            throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
+                    "Failed to start watcher: scheduler rejected task", e);
+        }
+    }
+
+    private boolean rescheduleWatch(long initialDelayMs, long intervalMs, String reason) {
+        synchronized (watchRescheduleLock) {
+            if (closed || scheduler == null || scheduler.isShutdown()) {
+                lastError = "Watcher reschedule skipped: scheduler is closed";
+                return false;
+            }
+            ScheduledFuture<?> replacement;
+            try {
+                replacement = scheduler.scheduleWithFixedDelay(this::watch,
+                        initialDelayMs, intervalMs, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException e) {
+                lastError = "Watcher reschedule rejected: " + e.getMessage();
+                log.error("Watcher reschedule rejected, reason={}", reason, e);
+                return false;
+            }
+            ScheduledFuture<?> previous = watchFuture;
+            watchFuture = replacement;
+            currentWatchIntervalMs = intervalMs;
+            if (previous != null) {
+                previous.cancel(false);
+            }
+            return true;
+        }
+    }
+
+    private static boolean hasChanged(AccountSnapshot current, AccountSnapshot candidate) {
+        String currentVersion = concreteVersion(current.getVersionId());
+        String candidateVersion = concreteVersion(candidate.getVersionId());
+        if (currentVersion != null && candidateVersion != null && !currentVersion.equals(candidateVersion)) {
+            return true;
+        }
+        return !current.getAccount().equals(candidate.getAccount());
+    }
+
+    private static String generationId(AccountSnapshot snapshot) {
+        String version = concreteVersion(snapshot.getVersionId());
+        if (version != null) {
+            return "ssm:" + version;
+        }
+        try {
+            DbAccount account = snapshot.getAccount();
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(GENERATION_KEY, "HmacSHA256"));
+            mac.update(account.getUserName().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            mac.update((byte) 0);
+            byte[] digest = mac.doFinal(account.getPassword().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            String encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+            return "local:" + encoded.substring(0, 16);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("HmacSHA256 is unavailable", e);
+        }
+    }
+
+    private static String concreteVersion(String versionId) {
+        if (versionId == null || versionId.trim().isEmpty()
+                || SSM_CURRENT_VERSION.equalsIgnoreCase(versionId.trim())) {
+            return null;
+        }
+        return versionId.trim();
+    }
+
+    private static byte[] createGenerationKey() {
+        byte[] key = new byte[32];
+        new SecureRandom().nextBytes(key);
+        return key;
+    }
+
+    private void ensureOpen() throws SQLException {
+        if (closed) {
+            throw new SQLException("DynamicSecretRotationDb is closed");
+        }
+    }
+
+    @Override
+    public synchronized void close() {
+        // credentialLock: an in-flight rotation finishes before close, and none starts after it.
+        // watchRescheduleLock: a concurrent reschedule cannot install a new task after the cancel below.
+        synchronized (credentialLock) {
+            synchronized (watchRescheduleLock) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                if (watchFuture != null) {
+                    watchFuture.cancel(true);
+                }
+            }
+        }
+        if (ownsWatchScheduler && scheduler != null) {
+            scheduler.shutdownNow();
+        }
+        if (ownsCredentialChangeExecutor) {
+            closeCredentialChangeExecutorQuietly();
+        }
+        rotationHandlers.clear();
+        listeners.clear();
+        rotationListeners.clear();
+    }
+
+    private void closeCredentialChangeExecutorQuietly() {
+        if (credentialChangeExecutor != null && !credentialChangeExecutor.isShutdown()) {
+            credentialChangeExecutor.shutdownNow();
+        }
+    }
+
+    /** Immutable pair of an account snapshot and the generation id derived from it. */
+    public static final class SnapshotState {
+        private final AccountSnapshot snapshot;
+        private final String generationId;
+
+        SnapshotState(AccountSnapshot snapshot, String generationId) {
+            this.snapshot = snapshot;
+            this.generationId = generationId;
+        }
+
+        public AccountSnapshot getSnapshot() {
+            return snapshot;
+        }
+
+        public String getGenerationId() {
+            return generationId;
+        }
+    }
+
+    private static final class RotationTransition {
+        private final SnapshotState previous;
+        private final SnapshotState current;
+        private final RotationTrigger trigger;
+        private final long startedAtEpochMs;
+        private final long durationMs;
+
+        private RotationTransition(SnapshotState previous, SnapshotState current,
+                                   RotationTrigger trigger, long startedAtEpochMs, long durationMs) {
+            this.previous = previous;
+            this.current = current;
+            this.trigger = trigger;
+            this.startedAtEpochMs = startedAtEpochMs;
+            this.durationMs = durationMs;
+        }
+    }
+
     @Data
     @AllArgsConstructor
     public static class HealthCheckResult {
@@ -443,233 +620,5 @@ public class DynamicSecretRotationDb implements AutoCloseable {
         private String currentUser;
         private int watchFailures;
         private String lastError;
-    }
-
-    // ==================== 公共工具方法 ====================
-
-    /**
-     * 构建 JDBC URL
-     * 
-     * <p>根据 {@link DbConfig} 中的配置参数构建完整的 MySQL JDBC URL。
-     * 可用于连接池等外部组件配置数据源。</p>
-     * 
-     * @return JDBC URL，格式为 jdbc:mysql://host:port[/dbName][?params]
-     * @since 1.0.0
-     */
-    public String buildJdbcUrl() {
-        DbConfig db = config.getDbConfig();
-        StringBuilder url = new StringBuilder(JDBC_URL_PREFIX)
-                .append(db.getIpAddress()).append(":").append(db.getPort());
-        if (db.getDbName() != null && !db.getDbName().isEmpty()) {
-            url.append("/").append(db.getDbName());
-        }
-        if (db.getParamStr() != null && !db.getParamStr().isEmpty()) {
-            url.append("?").append(db.getParamStr());
-        }
-        return url.toString();
-    }
-
-    // ==================== 私有方法 ====================
-
-    private DbAccount fetchAccount() throws SsmRotationException {
-        return ssmRequester.getCurrentAccount(
-                config.getDbConfig().getSecretName()
-        );
-    }
-
-    private void startWatcher() throws SsmRotationException {
-        String secretName = config.getDbConfig().getSecretName();
-        if (configuredWatchScheduler != null) {
-            scheduler = configuredWatchScheduler;
-            ownsWatchScheduler = false;
-        } else {
-            scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "SSM-Watcher-" + secretName);
-                t.setDaemon(true);
-                return t;
-            });
-            ownsWatchScheduler = true;
-        }
-
-        long interval = baseWatchIntervalMs;
-        // 添加随机初始延时（0 到 interval 之间），避免多实例同时启动时造成 SSM API 请求风暴
-        long initialDelay = ThreadLocalRandom.current().nextLong(interval);
-        scheduleWatchOrThrow(initialDelay, interval);
-        log.info("Watcher started for secret [{}], initialDelay: {} ms, interval: {} ms, customScheduler={}",
-                secretName, initialDelay, interval, !ownsWatchScheduler);
-    }
-
-    private void watch() {
-        if (closed) {
-            return;
-        }
-
-        try {
-            DbAccount newAccount = fetchAccount();
-            DbAccount oldAccountForNotify = null;
-            DbAccount newAccountForNotify = null;
-            
-            // 成功，重置失败计数
-            int previousFailures = watchFailures.getAndSet(0);
-            lastError = null;
-
-            // 使用同步块保护凭据更新
-            synchronized (credentialLock) {
-                // 检测凭据是否变化（用户名或密码任一变化即更新）
-                if (isCredentialChanged(currentAccount, newAccount)) {
-                    log.info("Credential rotated: {} -> {}", currentAccount.getUserName(), newAccount.getUserName());
-                    oldAccountForNotify = this.currentAccount;
-                    this.currentAccount = newAccount;
-                    newAccountForNotify = newAccount;
-                }
-            }
-
-            if (oldAccountForNotify != null) {
-                notifyCredentialChanged(oldAccountForNotify, newAccountForNotify);
-            }
-
-            // 如果之前有过退避，恢复正常调度间隔
-            if (previousFailures > 0) {
-                if (currentWatchIntervalMs > baseWatchIntervalMs) {
-                    boolean resumed = rescheduleWatch(baseWatchIntervalMs, baseWatchIntervalMs, "watch-recovered");
-                    if (resumed) {
-                        log.info("Watch recovered after {} failures, resuming normal interval: {} ms",
-                                previousFailures, baseWatchIntervalMs);
-                    }
-                } else {
-                    log.info("Watch recovered after {} failures", previousFailures);
-                }
-            }
-        } catch (Exception e) {
-            int failures = watchFailures.incrementAndGet();
-            lastError = e.getMessage();
-            
-            if (failures >= MAX_WATCH_FAILURES) {
-                log.error("Watch failed {} times consecutively: {}. Consider checking SSM service availability.", 
-                        failures, e.getMessage());
-                
-                // 应用指数退避：取消当前定时任务，以更长的间隔重新调度
-                long backoffInterval = Math.min(
-                        baseWatchIntervalMs * (1L << Math.min(failures - MAX_WATCH_FAILURES, 5)),
-                        MAX_BACKOFF_INTERVAL_MS);
-                if (backoffInterval > currentWatchIntervalMs) {
-                    log.warn("Applying exponential backoff, next retry interval: {} ms", backoffInterval);
-                    boolean backoffApplied = rescheduleWatch(backoffInterval, backoffInterval, "watch-failure-backoff");
-                    if (!backoffApplied) {
-                        log.error("Failed to apply watch backoff schedule, keep current watcher schedule");
-                    }
-                }
-            } else {
-                log.warn("Watch failed ({}/{}): {}", failures, MAX_WATCH_FAILURES, e.getMessage());
-            }
-        }
-    }
-
-    /**
-     * 启动 Watcher 任务
-     */
-    private void scheduleWatchOrThrow(long initialDelayMs, long intervalMs) throws SsmRotationException {
-        try {
-            watchFuture = scheduler.scheduleWithFixedDelay(this::watch, initialDelayMs, intervalMs, TimeUnit.MILLISECONDS);
-            currentWatchIntervalMs = intervalMs;
-        } catch (RejectedExecutionException e) {
-            throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
-                    "Failed to start watcher: scheduler rejected task", e);
-        }
-    }
-
-    /**
-     * 重调度 Watcher（用于指数退避或恢复默认间隔）
-     */
-    private boolean rescheduleWatch(long initialDelayMs, long intervalMs, String reason) {
-        synchronized (watchRescheduleLock) {
-            if (closed || scheduler == null || scheduler.isShutdown()) {
-                lastError = "Watcher reschedule skipped: scheduler is closed";
-                log.error("Watcher reschedule skipped, reason={}, scheduler unavailable", reason);
-                return false;
-            }
-
-            ScheduledFuture<?> previousFuture = watchFuture;
-            final ScheduledFuture<?> newFuture;
-            try {
-                newFuture = scheduler.scheduleWithFixedDelay(this::watch, initialDelayMs, intervalMs,
-                        TimeUnit.MILLISECONDS);
-            } catch (RejectedExecutionException e) {
-                lastError = "Watcher reschedule rejected: " + e.getMessage();
-                log.error("Watcher reschedule rejected, reason={}, initialDelay={}ms, interval={}ms",
-                        reason, initialDelayMs, intervalMs, e);
-                return false;
-            }
-
-            watchFuture = newFuture;
-            currentWatchIntervalMs = intervalMs;
-            if (previousFuture != null) {
-                previousFuture.cancel(false);
-            }
-            log.info("Watcher rescheduled, reason={}, initialDelay={}ms, interval={}ms",
-                    reason, initialDelayMs, intervalMs);
-            return true;
-        }
-    }
-
-    /**
-     * 通知所有监听器凭据已变更
-     * 
-     * @param oldAccount 旧凭据
-     * @param newAccount 新凭据
-     */
-    private void notifyCredentialChanged(DbAccount oldAccount, DbAccount newAccount) {
-        for (CredentialChangeListener listener : listeners) {
-            Runnable callback = () -> {
-                try {
-                    listener.onCredentialChanged(oldAccount, newAccount);
-                } catch (Exception e) {
-                    log.warn("CredentialChangeListener callback failed: {}", e.getMessage(), e);
-                }
-            };
-
-            try {
-                credentialChangeExecutor.execute(callback);
-            } catch (RejectedExecutionException e) {
-                if (!closed) {
-                    log.warn("CredentialChangeExecutor rejected callback, fallback to current thread: {}", e.getMessage());
-                    callback.run();
-                } else {
-                    log.info("CredentialChangeExecutor rejected callback during shutdown, skipping listener notification");
-                }
-            }
-        }
-    }
-
-    /**
-     * 检测凭据是否变化（用户名或密码任一变化）
-     */
-    private boolean isCredentialChanged(DbAccount oldAccount, DbAccount newAccount) {
-        if (oldAccount == null || newAccount == null) {
-            return true;
-        }
-        // 用户名变化
-        if (!newAccount.getUserName().equals(oldAccount.getUserName())) {
-            return true;
-        }
-        // 密码变化（同一用户密码轮转场景）
-        if (!newAccount.getPassword().equals(oldAccount.getPassword())) {
-            log.info("Password rotated for user: {}", newAccount.getUserName());
-            return true;
-        }
-        return false;
-    }
-
-    /**
-     * 静默关闭 credentialChangeExecutor（用于构造函数失败时的资源清理）
-     */
-    private void closeCredentialChangeExecutorQuietly() {
-        if (ownsCredentialChangeExecutor && credentialChangeExecutor != null
-                && !credentialChangeExecutor.isShutdown()) {
-            try {
-                credentialChangeExecutor.shutdownNow();
-            } catch (Exception ignored) {
-            }
-        }
     }
 }

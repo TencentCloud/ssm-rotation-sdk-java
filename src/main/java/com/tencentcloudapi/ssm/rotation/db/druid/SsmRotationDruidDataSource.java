@@ -16,21 +16,26 @@
 
 package com.tencentcloudapi.ssm.rotation.db.druid;
 
-import com.alibaba.druid.pool.DruidAbstractDataSource;
+import com.alibaba.druid.pool.DruidConnectionHolder;
 import com.alibaba.druid.pool.DruidDataSource;
+import com.alibaba.druid.pool.DruidPooledConnection;
 import com.tencentcloudapi.ssm.rotation.SsmRotationException;
 import com.tencentcloudapi.ssm.rotation.config.DynamicSecretRotationConfig;
 import com.tencentcloudapi.ssm.rotation.db.AbstractSsmRotationDataSource;
-import com.tencentcloudapi.ssm.rotation.db.CredentialChangeListener;
 import com.tencentcloudapi.ssm.rotation.db.DynamicSecretRotationDb;
 import com.tencentcloudapi.ssm.rotation.db.ExtraPropertiesApplier;
+import com.tencentcloudapi.ssm.rotation.db.pool.PoolFactory;
+import com.tencentcloudapi.ssm.rotation.db.pool.PoolGenerationManager;
+import com.tencentcloudapi.ssm.rotation.db.pool.PoolLifecycle;
+import com.tencentcloudapi.ssm.rotation.ssm.AccountSnapshot;
 import com.tencentcloudapi.ssm.rotation.ssm.DbAccount;
 import lombok.extern.slf4j.Slf4j;
 
 import javax.sql.DataSource;
-import java.lang.reflect.Field;
+import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.Map;
+import java.util.Locale;
+import java.util.Properties;
 
 /**
  * 基于 Druid 连接池的 SSM 凭据轮转数据源
@@ -41,8 +46,8 @@ import java.util.Map;
  * <h2>核心特性</h2>
  * <ul>
  *   <li>实现标准 {@link DataSource} 接口，可直接替换原有数据源</li>
- *   <li>凭据轮转时自动更新 Druid 的用户名密码</li>
- *   <li>凭据轮转时自动软淘汰旧连接，新连接使用新凭据</li>
+ *   <li>凭据轮转时创建并校验独立的新连接池代际</li>
+ *   <li>原子切换后排空旧代际连接，新借用使用新代际</li>
  *   <li>支持 Builder 模式配置，提供合理默认值</li>
  *   <li>支持传入自定义 DruidDataSource 进行精细配置</li>
  * </ul>
@@ -76,13 +81,9 @@ import java.util.Map;
 @Slf4j
 public class SsmRotationDruidDataSource extends AbstractSsmRotationDataSource<DruidDataSource> {
 
-    /**
-     * 私有构造函数，通过 Builder 创建实例
-     */
     private SsmRotationDruidDataSource(DynamicSecretRotationDb rotationDb,
-                                       DruidDataSource druidDataSource,
-                                       CredentialChangeListener credentialChangeListener) {
-        super(rotationDb, druidDataSource, credentialChangeListener, "DruidDataSource");
+                                       PoolGenerationManager<DruidDataSource> generationManager) {
+        super(rotationDb, generationManager, "DruidDataSource");
     }
 
     /**
@@ -135,7 +136,7 @@ public class SsmRotationDruidDataSource extends AbstractSsmRotationDataSource<Dr
         private long maxWait = 60000;
         private long timeBetweenEvictionRunsMillis = 60000;
         private long minEvictableIdleTimeMillis = 300000;
-        private String validationQuery = "SELECT 1";
+        private String validationQuery;
         private boolean testWhileIdle = true;
         private boolean testOnBorrow = false;
         private boolean testOnReturn = false;
@@ -146,7 +147,7 @@ public class SsmRotationDruidDataSource extends AbstractSsmRotationDataSource<Dr
          * 扩展属性：用于设置 SDK 未显式暴露的 Druid 原生参数
          * <p>key 为 Druid setter 方法名去掉 "set" 前缀后首字母小写的属性名，
          * 例如 "maxEvictableIdleTimeMillis"、"phyTimeoutMillis" 等。</p>
-         * <p>显式参数（如 maxActive、minIdle 等）优先级高于 extraProperties 中的同名配置。</p>
+         * <p>extraProperties 在显式参数（如 maxActive、minIdle 等）之后应用，同名配置以 extraProperties 为准。</p>
          */
         private java.util.Map<String, Object> extraProperties;
 
@@ -215,7 +216,7 @@ public class SsmRotationDruidDataSource extends AbstractSsmRotationDataSource<Dr
         }
 
         /**
-         * 设置验证查询 SQL，默认 "SELECT 1"
+         * 设置验证查询 SQL；未设置时使用数据库方言默认值（内置 MySQL/PostgreSQL/SQL Server 为 "SELECT 1"）
          */
         public Builder validationQuery(String validationQuery) {
             this.validationQuery = validationQuery;
@@ -300,162 +301,159 @@ public class SsmRotationDruidDataSource extends AbstractSsmRotationDataSource<Dr
          * @throws SsmRotationException 当配置无效或初始化失败时抛出
          */
         public SsmRotationDruidDataSource build() throws SsmRotationException {
-            // 参数校验
             if (rotationConfig == null) {
                 throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
                         "rotationConfig cannot be null");
             }
 
-            // 1. 创建 SSM 凭据轮转连接工厂
             DynamicSecretRotationDb rotationDb = new DynamicSecretRotationDb(rotationConfig);
-
-            // 2. 获取初始凭据
-            DbAccount initialAccount = rotationDb.getCurrentAccount();
-            String jdbcUrl = rotationDb.buildJdbcUrl();
-
-            // 3. 创建或配置 DruidDataSource
-            DruidDataSource druid;
-            if (customDruidDataSource != null) {
-                // 高级模式：使用用户自定义的 DruidDataSource
-                druid = customDruidDataSource;
-            } else {
-                // 简单模式：根据 Builder 参数创建
-                druid = new DruidDataSource();
-                druid.setMaxActive(maxActive);
-                druid.setMinIdle(minIdle);
-                druid.setInitialSize(initialSize);
-                druid.setMaxWait(maxWait);
-                druid.setTimeBetweenEvictionRunsMillis(timeBetweenEvictionRunsMillis);
-                druid.setMinEvictableIdleTimeMillis(minEvictableIdleTimeMillis);
-                druid.setValidationQuery(validationQuery);
-                druid.setTestWhileIdle(testWhileIdle);
-                druid.setTestOnBorrow(testOnBorrow);
-                druid.setTestOnReturn(testOnReturn);
-                druid.setKeepAlive(keepAlive);
-                druid.setKeepAliveBetweenTimeMillis(keepAliveBetweenTimeMillis);
-
-                // 应用扩展属性：通过反射调用 Druid 原生 setter，支持用户配置 SDK 未显式暴露的参数
-                ExtraPropertiesApplier.apply(druid, extraProperties);
-            }
-
-            // 设置连接信息（无论哪种模式都由 SDK 管理）
-            druid.setUrl(jdbcUrl);
-            druid.setUsername(initialAccount.getUserName());
-            druid.setPassword(initialAccount.getPassword());
-
-            // 4. 初始化 Druid 连接池
+            DruidDataSource initial = null;
+            PoolGenerationManager<DruidDataSource> manager = null;
             try {
-                druid.init();
-                log.info("DruidDataSource initialized, url={}, username={}, maxActive={}, minIdle={}",
-                        jdbcUrl, initialAccount.getUserName(), druid.getMaxActive(), druid.getMinIdle());
-            } catch (SQLException e) {
-                // 初始化失败，清理资源
+                DruidDataSource template;
+                if (customDruidDataSource != null) {
+                    template = customDruidDataSource;
+                } else {
+                    template = new DruidDataSource();
+                    template.setMaxActive(maxActive);
+                    template.setMinIdle(minIdle);
+                    template.setInitialSize(initialSize);
+                    template.setMaxWait(maxWait);
+                    template.setTimeBetweenEvictionRunsMillis(timeBetweenEvictionRunsMillis);
+                    template.setMinEvictableIdleTimeMillis(minEvictableIdleTimeMillis);
+                    template.setValidationQuery(isBlank(validationQuery)
+                            ? rotationDb.getDefaultValidationQuery() : validationQuery);
+                    template.setTestWhileIdle(testWhileIdle);
+                    template.setTestOnBorrow(testOnBorrow);
+                    template.setTestOnReturn(testOnReturn);
+                    template.setKeepAlive(keepAlive);
+                    template.setKeepAliveBetweenTimeMillis(keepAliveBetweenTimeMillis);
+                    ExtraPropertiesApplier.apply(template, extraProperties);
+                }
+
+                String candidateValidationQuery = template.getValidationQuery();
+                if (candidateValidationQuery == null || candidateValidationQuery.trim().isEmpty()) {
+                    candidateValidationQuery = rotationDb.getDefaultValidationQuery();
+                }
+                final DruidDataSource poolTemplate = template;
+                PoolFactory<DruidDataSource> factory = (snapshot, generationId) ->
+                        createPool(rotationDb, poolTemplate, snapshot);
+                DynamicSecretRotationDb.SnapshotState initialState = currentState(rotationDb);
+                String initialGeneration = initialState.getGenerationId();
+                initial = factory.create(initialState.getSnapshot(), initialGeneration);
+                manager = new PoolGenerationManager<DruidDataSource>(initial,
+                        initialGeneration, factory, new DruidLifecycle(),
+                        candidateValidationQuery, rotationConfig.getValidationTimeoutSeconds(),
+                        rotationConfig.getDrainTimeoutMs());
+                manager.validateActive();
+                log.info("SsmRotationDruidDataSource initialized, type={}, generation={}",
+                        rotationDb.getDatabaseDialect().id(), rotationDb.getCurrentGenerationId());
+                return new SsmRotationDruidDataSource(rotationDb, manager);
+            } catch (Exception | Error e) {
+                if (manager != null) {
+                    manager.close();
+                } else if (initial != null) {
+                    initial.close();
+                }
                 rotationDb.close();
-                try {
-                    druid.close();
-                } catch (Exception ignored) {
+                if (e instanceof Error) {
+                    throw (Error) e;
                 }
                 throw new SsmRotationException(SsmRotationException.ERROR_CONFIG,
                         "Failed to initialize DruidDataSource: " + e.getMessage(), e);
             }
+        }
 
-            // 5. 注册凭据变更监听器
-            CredentialChangeListener listener = new DruidCredentialChangeListener(druid);
-            rotationDb.addCredentialChangeListener(listener);
+        private static DruidDataSource createPool(DynamicSecretRotationDb rotationDb,
+                                                  DruidDataSource template,
+                                                  AccountSnapshot snapshot) throws Exception {
+            DruidDataSource candidate = template.cloneDruidDataSource();
+            if (candidate == null) {
+                throw new IllegalStateException("DruidDataSource template could not be cloned");
+            }
+            try {
+                candidate.setUrl(rotationDb.buildJdbcUrl());
+                Properties properties = rotationDb.buildConnectionProperties(snapshot.getAccount());
+                if (properties == null) {
+                    properties = legacyProperties(snapshot.getAccount());
+                }
+                candidate.setUsername(properties.getProperty("user"));
+                candidate.setPassword(properties.getProperty("password"));
+                properties.remove("user");
+                properties.remove("password");
+                Properties mergedProperties = sanitize(candidate.getConnectProperties());
+                mergedProperties.putAll(properties);
+                candidate.setConnectProperties(mergedProperties);
+                candidate.init();
+                return candidate;
+            } catch (Exception e) {
+                candidate.close();
+                throw e;
+            }
+        }
 
-            log.info("SsmRotationDruidDataSource created successfully");
-            return new SsmRotationDruidDataSource(rotationDb, druid, listener);
+        private static Properties sanitize(Properties source) {
+            Properties result = new Properties();
+            if (source != null) {
+                result.putAll(source);
+            }
+            for (String name : result.stringPropertyNames().toArray(new String[0])) {
+                String normalized = name.trim().toLowerCase(Locale.ROOT);
+                if ("user".equals(normalized) || "username".equals(normalized)
+                        || "password".equals(normalized)) {
+                    result.remove(name);
+                }
+            }
+            return result;
+        }
+
+        private static Properties legacyProperties(DbAccount account) {
+            Properties properties = new Properties();
+            properties.setProperty("user", account.getUserName());
+            properties.setProperty("password", account.getPassword());
+            return properties;
+        }
+
+        private static boolean isBlank(String value) {
+            return value == null || value.trim().isEmpty();
+        }
+
+        private static DynamicSecretRotationDb.SnapshotState currentState(DynamicSecretRotationDb rotationDb) {
+            DynamicSecretRotationDb.SnapshotState state = rotationDb.getCurrentSnapshotState();
+            if (state == null) {
+                throw new IllegalStateException("rotation snapshot is not initialized");
+            }
+            return state;
         }
     }
 
-    // ==================== 内部类 ====================
-
-    /**
-     * Druid 凭据变更监听器
-     * 
-     * <p>当 SSM 凭据发生轮转时，自动更新 Druid 的用户名密码，并软淘汰旧连接。</p>
-     */
-    @Slf4j
-    private static class DruidCredentialChangeListener implements CredentialChangeListener {
-
-        private final DruidDataSource druidDataSource;
-
-        DruidCredentialChangeListener(DruidDataSource druidDataSource) {
-            this.druidDataSource = druidDataSource;
+    private static final class DruidLifecycle implements PoolLifecycle<DruidDataSource> {
+        @Override
+        public void beginDrain(DruidDataSource dataSource) {
+            dataSource.setKeepAlive(false);
+            dataSource.setMinIdle(0);
+            dataSource.shrink(true, true);
         }
 
         @Override
-        public void onCredentialChanged(DbAccount oldAccount, DbAccount newAccount) {
-            log.info("Credential rotated, updating DruidDataSource: {} -> {}",
-                    oldAccount.getUserName(), newAccount.getUserName());
-
-            // 1. 更新 Druid 的用户名和密码
-            // 注意：Druid 在 init() 后，setUsername() 会抛出 UnsupportedOperationException，
-            // 需要通过反射绕过 inited 检查直接修改底层字段
-            updateDruidCredential(druidDataSource, newAccount.getUserName(), newAccount.getPassword());
-
-            // 2. 软淘汰旧连接
-            // 说明：仅调用 shrink(true, true) 时，<= minIdle 的空闲连接可能保留，
-            // 轮转后这些连接仍可能短暂使用旧凭据。这里临时将 minIdle 置 0 后 shrink，
-            // 尽量淘汰所有空闲旧连接，再恢复原 minIdle。
-            int originalMinIdle = druidDataSource.getMinIdle();
-            try {
-                // 获取当前活跃连接数用于日志
-                int activeCount = druidDataSource.getActiveCount();
-                int poolingCount = druidDataSource.getPoolingCount();
-
-                log.info("Druid pool status before eviction: activeCount={}, poolingCount={}",
-                        activeCount, poolingCount);
-
-                druidDataSource.setMinIdle(0);
-                druidDataSource.shrink(true, true);
-
-                log.info("Druid credential updated and idle connections evicted. " +
-                        "Active connections will be replaced on next borrow.");
-            } catch (Exception e) {
-                log.warn("Error during Druid connection eviction: {}", e.getMessage(), e);
-            } finally {
-                try {
-                    druidDataSource.setMinIdle(originalMinIdle);
-                } catch (Exception e) {
-                    log.warn("Failed to restore Druid minIdle after credential rotation: {}", e.getMessage(), e);
+        public void discard(DruidDataSource dataSource, Connection connection) throws SQLException {
+            if (connection instanceof DruidPooledConnection) {
+                DruidPooledConnection pooled = (DruidPooledConnection) connection;
+                DruidConnectionHolder holder = pooled.getConnectionHolder();
+                if (holder != null) {
+                    pooled.disable();
+                    dataSource.discardConnection(holder);
+                    return;
                 }
             }
+            connection.close();
         }
-        /**
-         * 通过反射更新 Druid 的用户名和密码，绕过 init() 后的限制
-         *
-         * <p>Druid 的 {@code DruidAbstractDataSource.setUsername()} 在 {@code inited=true} 后，
-         * 如果新值与旧值不同会抛出 {@code UnsupportedOperationException}。
-         * 而 {@code setPassword()} 在 {@code inited=true} 后仅打印日志并正常赋值。
-         * 为保持一致性和兼容性，username 通过反射修改，password 直接调用 setter。</p>
-         *
-         * <p><b>更新顺序说明：</b>先更新 password 再更新 username。
-         * 由于 username 和 password 的更新不是原子操作，中间存在短暂的时间窗口。
-         * 先更新 password（简单 setter 赋值，速度快），再更新 username（反射操作，相对较慢），
-         * 可以最大限度缩短不一致窗口。即使在窗口期内有新连接创建，
-         * 组合为「旧username + 新password」，连接池会自动重试，不会影响服务可用性。</p>
-         */
-        private static void updateDruidCredential(DruidDataSource dataSource, String username, String password) {
-            // 先更新 password：Druid 允许 init 后直接调用 setPassword，操作快速
-            dataSource.setPassword(password);
 
-            // 再更新 username：通过反射绕过 inited 检查，操作相对较慢
-            try {
-                Field usernameField = DruidAbstractDataSource.class.getDeclaredField("username");
-                usernameField.setAccessible(true);
-                usernameField.set(dataSource, username);
-            } catch (NoSuchFieldException | IllegalAccessException e) {
-                // 反射失败时回退到直接调用（兼容未来 Druid 版本可能移除限制的情况）
-                log.warn("Failed to update Druid username via reflection, falling back to setter: {}", e.getMessage());
-                try {
-                    dataSource.setUsername(username);
-                } catch (Exception ex) {
-                    log.error("Failed to update Druid username: {}", ex.getMessage(), ex);
-                    throw new RuntimeException("Failed to update Druid username after credential rotation", ex);
-                }
-            }
-        }
+        @Override
+        public void close(DruidDataSource dataSource) { dataSource.close(); }
+
+        @Override
+        public boolean isHealthy(DruidDataSource dataSource) { return !dataSource.isClosed(); }
     }
 
 }

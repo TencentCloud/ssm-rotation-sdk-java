@@ -2,6 +2,11 @@ package com.tencentcloudapi.ssm.rotation.spring;
 
 import com.tencentcloudapi.ssm.rotation.quickstart.SsmRotationPoolType;
 import org.junit.Test;
+import org.springframework.core.env.StandardEnvironment;
+
+import java.lang.reflect.Method;
+
+import com.tencentcloudapi.ssm.rotation.quickstart.SsmRotationDataSourceOptions;
 
 import static org.junit.Assert.assertEquals;
 
@@ -51,5 +56,51 @@ public class SsmRotationPropertiesTest {
         assertEquals("127.0.0.1", resolved.getDb().getIp());
         assertEquals(Integer.valueOf(3308), resolved.getDb().getPort());
         assertEquals("explicit_db", resolved.getDb().getName());
+    }
+
+    @Test
+    public void testDialectDefaultPortAndExplicitOverride() throws Exception {
+        SsmRotationProperties root = new SsmRotationProperties();
+        SsmRotationAutoConfiguration autoConfiguration =
+                new SsmRotationAutoConfiguration(new StandardEnvironment());
+        Method toOptions = SsmRotationAutoConfiguration.class.getDeclaredMethod(
+                "toOptions", SsmRotationProperties.class,
+                SsmRotationProperties.DataSourceProperties.class);
+        toOptions.setAccessible(true);
+
+        SsmRotationProperties.DataSourceProperties pg = new SsmRotationProperties.DataSourceProperties();
+        pg.getDb().setType("postgresql");
+        SsmRotationDataSourceOptions defaultPort = (SsmRotationDataSourceOptions) toOptions.invoke(
+                autoConfiguration, root, pg);
+        assertEquals(5432, defaultPort.getPort());
+
+        pg.getDb().setPort(3306);
+        SsmRotationDataSourceOptions explicitPort = (SsmRotationDataSourceOptions) toOptions.invoke(
+                autoConfiguration, root, pg);
+        assertEquals(3306, explicitPort.getPort());
+
+        SsmRotationProperties.DataSourceProperties pgAlias =
+                new SsmRotationProperties.DataSourceProperties();
+        pgAlias.getDb().setType("pgsql");
+        SsmRotationDataSourceOptions aliasPort = (SsmRotationDataSourceOptions) toOptions.invoke(
+                autoConfiguration, root, pgAlias);
+        assertEquals(5432, aliasPort.getPort());
+
+        root.getCredential().setEndpoint("ssm.internal.tencentcloudapi.com");
+        root.getCredential().setStsEndpoint("sts.internal.tencentcloudapi.com");
+        SsmRotationDataSourceOptions withEndpoints = (SsmRotationDataSourceOptions) toOptions.invoke(
+                autoConfiguration, root, pgAlias);
+        assertEquals("ssm.internal.tencentcloudapi.com", withEndpoints.getEndpoint());
+        assertEquals("sts.internal.tencentcloudapi.com", withEndpoints.getStsEndpoint());
+    }
+
+    @Test
+    public void testDbPropertiesEqualsAndHashCodeIgnorePortExplicitlySet() {
+        SsmRotationProperties.DbProperties implicitDefault = new SsmRotationProperties.DbProperties();
+        SsmRotationProperties.DbProperties explicitDefault = new SsmRotationProperties.DbProperties();
+        explicitDefault.setPort(3306);
+
+        assertEquals(implicitDefault, explicitDefault);
+        assertEquals(implicitDefault.hashCode(), explicitDefault.hashCode());
     }
 }

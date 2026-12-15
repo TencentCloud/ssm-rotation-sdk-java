@@ -17,6 +17,7 @@
 package com.tencentcloudapi.ssm.rotation.quickstart;
 
 import com.tencentcloudapi.ssm.rotation.SsmRotationException;
+import com.tencentcloudapi.ssm.rotation.dialect.DatabaseDialectRegistry;
 import com.tencentcloudapi.ssm.rotation.ssm.CredentialType;
 
 import javax.sql.DataSource;
@@ -53,6 +54,8 @@ public final class SsmRotationQuickStart {
     public static class Builder {
         private final SsmRotationDataSourceOptions.SsmRotationDataSourceOptionsBuilder delegate =
                 SsmRotationDataSourceOptions.builder();
+        /** Whether the caller chose a port; otherwise the selected dialect's default port is used. */
+        private boolean portSet;
 
         private Builder() {
         }
@@ -81,6 +84,11 @@ public final class SsmRotationQuickStart {
             return this;
         }
 
+        public Builder stsEndpoint(String stsEndpoint) {
+            delegate.stsEndpoint(stsEndpoint);
+            return this;
+        }
+
         public Builder permanentCredential(String secretId, String secretKey) {
             delegate.credentialType(CredentialType.PERMANENT);
             delegate.secretId(secretId);
@@ -96,6 +104,15 @@ public final class SsmRotationQuickStart {
             delegate.secretKey(secretKey);
             delegate.token(token);
             delegate.roleName(null);
+            return this;
+        }
+
+        public Builder oidc() {
+            delegate.credentialType(CredentialType.OIDC);
+            delegate.roleName(null);
+            delegate.secretId(null);
+            delegate.secretKey(null);
+            delegate.token(null);
             return this;
         }
 
@@ -116,7 +133,38 @@ public final class SsmRotationQuickStart {
         public Builder db(String ipAddress, int port, String dbName) {
             delegate.ipAddress(ipAddress);
             delegate.port(port);
+            portSet = true;
             delegate.dbName(dbName);
+            return this;
+        }
+
+        public Builder databaseType(String databaseType) {
+            delegate.databaseType(databaseType);
+            return this;
+        }
+
+        public Builder jdbcProperties(Map<String, String> jdbcProperties) {
+            delegate.jdbcProperties(jdbcProperties);
+            return this;
+        }
+
+        public Builder jdbcProperty(String name, String value) {
+            SsmRotationDataSourceOptions current = delegate.build();
+            Map<String, String> properties = current.getJdbcProperties() == null
+                    ? new LinkedHashMap<String, String>()
+                    : new LinkedHashMap<String, String>(current.getJdbcProperties());
+            properties.put(name, value);
+            delegate.jdbcProperties(properties);
+            return this;
+        }
+
+        public Builder drainTimeoutMs(long drainTimeoutMs) {
+            delegate.drainTimeoutMs(drainTimeoutMs);
+            return this;
+        }
+
+        public Builder validationTimeoutSeconds(int validationTimeoutSeconds) {
+            delegate.validationTimeoutSeconds(validationTimeoutSeconds);
             return this;
         }
 
@@ -127,6 +175,7 @@ public final class SsmRotationQuickStart {
 
         public Builder port(int port) {
             delegate.port(port);
+            portSet = true;
             return this;
         }
 
@@ -135,6 +184,8 @@ public final class SsmRotationQuickStart {
             return this;
         }
 
+        /** @deprecated use {@link #jdbcProperties(java.util.Map)}. */
+        @Deprecated
         public Builder paramStr(String paramStr) {
             delegate.paramStr(paramStr);
             return this;
@@ -166,7 +217,22 @@ public final class SsmRotationQuickStart {
         }
 
         public SsmRotationDataSourceOptions buildOptions() {
+            if (!portSet) {
+                Integer defaultPort = dialectDefaultPort(delegate.build().getDatabaseType());
+                if (defaultPort != null) {
+                    delegate.port(defaultPort);
+                }
+            }
             return delegate.build();
+        }
+
+        /** Returns null for unknown types; the factory reports them when the data source is created. */
+        private static Integer dialectDefaultPort(String databaseType) {
+            try {
+                return new DatabaseDialectRegistry().require(databaseType).defaultPort();
+            } catch (SsmRotationException unknownType) {
+                return null;
+            }
         }
 
         public DataSource build() throws SsmRotationException {

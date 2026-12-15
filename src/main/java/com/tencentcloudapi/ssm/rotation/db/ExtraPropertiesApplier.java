@@ -64,7 +64,7 @@ public final class ExtraPropertiesApplier {
                         Class<?> paramType = method.getParameterTypes()[0];
                         Object convertedValue = convertValue(value, paramType);
                         method.invoke(target, convertedValue);
-                        log.debug("Applied extra property: {}={}", propertyName, value);
+                        log.debug("Applied extra property: {}", propertyName);
                         applied = true;
                         break;
                     } catch (Exception e) {

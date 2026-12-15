@@ -6,7 +6,7 @@
 
     <groupId>com.tencentcloudapi</groupId>
     <artifactId>ssm-rotation-sdk-java</artifactId>
-    <version>1.0.2</version>
+    <version>1.1.1</version>
     <packaging>jar</packaging>
 
     <name>ssm-rotation-sdk-java</name>
@@ -35,19 +35,15 @@
         <url>https://github.com/TencentCloud/ssm-rotation-sdk-java</url>
     </scm>
 
-    <distributionManagement>
-      <snapshotRepository>
-        <id>Releases</id>
-        <url>https://central.sonatype.com/repository/maven-snapshots/</url>
-      </snapshotRepository>
-    </distributionManagement>
-
     <properties>
         <maven.compiler.source>1.8</maven.compiler.source>
         <maven.compiler.target>1.8</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <tencentcloud.sdk.version>3.1.1246</tencentcloud.sdk.version>
+        <!-- >= 3.1.1505: AbstractClient 通过 Credential.getSnapshot() 原子读取临时凭据（上游 PR #282）；3.1.1510 为满足该条件的首个 ssm 模块发布版本 -->
+        <tencentcloud.sdk.version>3.1.1510</tencentcloud.sdk.version>
         <mysql.connector.version>8.4.0</mysql.connector.version>
+        <postgresql.jdbc.version>42.7.13</postgresql.jdbc.version>
+        <mssql.jdbc.version>13.4.0.jre8</mssql.jdbc.version>
         <druid.version>1.2.21</druid.version>
         <hikaricp.version>4.0.3</hikaricp.version>
         <dbcp2.version>2.11.0</dbcp2.version>
@@ -59,6 +55,7 @@
         <nexus-staging-maven-plugin.version>1.7.0</nexus-staging-maven-plugin.version>
         <maven-gpg-plugin.version>3.2.7</maven-gpg-plugin.version>
         <byte-buddy.version>1.14.18</byte-buddy.version>
+        <japicmp.version>0.26.1</japicmp.version>
     </properties>
 
     <dependencies>
@@ -88,6 +85,22 @@
             <groupId>com.mysql</groupId>
             <artifactId>mysql-connector-j</artifactId>
             <version>${mysql.connector.version}</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- PostgreSQL driver (provided by the application when PostgreSQL is used) -->
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <version>${postgresql.jdbc.version}</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- SQL Server driver (Java 8 build, provided by the application) -->
+        <dependency>
+            <groupId>com.microsoft.sqlserver</groupId>
+            <artifactId>mssql-jdbc</artifactId>
+            <version>${mssql.jdbc.version}</version>
             <scope>provided</scope>
         </dependency>
 
@@ -125,6 +138,14 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-autoconfigure</artifactId>
+            <version>${spring-boot.version}</version>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- Generate IDE metadata for ssm.rotation.* configuration properties. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-configuration-processor</artifactId>
             <version>${spring-boot.version}</version>
             <optional>true</optional>
         </dependency>
@@ -207,6 +228,11 @@
                             <artifactId>lombok</artifactId>
                             <version>${lombok.version}</version>
                         </path>
+                        <path>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-configuration-processor</artifactId>
+                            <version>${spring-boot.version}</version>
+                        </path>
                     </annotationProcessorPaths>
                 </configuration>
             </plugin>
@@ -267,14 +293,21 @@
                         <configuration>
                             <target>
                                 <mkdir dir="${project.build.directory}/delombok"/>
+                                <path id="delombok.classpath">
+                                    <path refid="maven.plugin.classpath"/>
+                                    <path refid="maven.compile.classpath"/>
+                                </path>
+                                <property name="delombok.classpath.str" refid="delombok.classpath"/>
                                 <java classname="lombok.launch.Main" fork="true" failonerror="true">
-                                    <classpath refid="maven.plugin.classpath"/>
+                                    <classpath refid="delombok.classpath"/>
                                     <arg value="delombok"/>
                                     <arg value="${project.basedir}/src/main/java"/>
                                     <arg value="-d"/>
                                     <arg value="${project.build.directory}/delombok"/>
                                     <arg value="--encoding"/>
                                     <arg value="UTF-8"/>
+                                    <arg value="--classpath"/>
+                                    <arg value="${delombok.classpath.str}"/>
                                 </java>
                             </target>
                         </configuration>
@@ -325,37 +358,6 @@
                 <version>3.3.0</version>
             </plugin>
 
-        <plugin>
-          <groupId>org.sonatype.central</groupId>
-          <artifactId>central-publishing-maven-plugin</artifactId>
-          <version>0.8.0</version>
-          <extensions>true</extensions>
-          <configuration>
-            <publishingServerId>Releases</publishingServerId>
-            <autoPublish>true</autoPublish>
-          </configuration>
-        </plugin>
-        <plugin>
-          <groupId>org.apache.maven.plugins</groupId>
-          <artifactId>maven-gpg-plugin</artifactId>
-          <version>1.6</version>
-          <executions>
-            <execution>
-              <id>sign-artifacts</id>
-              <phase>verify</phase>
-              <goals>
-                <goal>sign</goal>
-              </goals>
-                <configuration>
-                  <!-- Prevent `gpg` from using pinentry programs -->
-                  <gpgArguments>
-                    <arg>--pinentry-mode</arg>
-                    <arg>loopback</arg>
-                  </gpgArguments>
-                </configuration>
-            </execution>
-          </executions>
-        </plugin>
             <!-- Site 插件 - 解决版本兼容性问题 -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -377,14 +379,14 @@
     </reporting>
 
     <profiles>
-        <!-- JDK 8~15：不需要额外 JVM 参数 -->
+        <!-- 预加载 Byte Buddy agent，避免受限运行环境中 Mockito 自附加失败 -->
         <profile>
             <id>jdk-below-16</id>
             <activation>
                 <jdk>[1.8,16)</jdk>
             </activation>
             <properties>
-                <surefire.argLine/>
+                <surefire.argLine>-javaagent:${settings.localRepository}/net/bytebuddy/byte-buddy-agent/${byte-buddy.version}/byte-buddy-agent-${byte-buddy.version}.jar</surefire.argLine>
             </properties>
         </profile>
 
@@ -395,14 +397,91 @@
                 <jdk>[16,)</jdk>
             </activation>
             <properties>
-                <surefire.argLine>--add-opens java.base/java.lang=ALL-UNNAMED --add-opens java.base/java.lang.reflect=ALL-UNNAMED --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.io=ALL-UNNAMED</surefire.argLine>
+                <surefire.argLine>-javaagent:${settings.localRepository}/net/bytebuddy/byte-buddy-agent/${byte-buddy.version}/byte-buddy-agent-${byte-buddy.version}.jar --add-opens java.base/java.lang=ALL-UNNAMED --add-opens java.base/java.lang.reflect=ALL-UNNAMED --add-opens java.base/java.util=ALL-UNNAMED --add-opens java.base/java.io=ALL-UNNAMED</surefire.argLine>
             </properties>
+        </profile>
+
+        <profile>
+            <id>compatibility</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>com.github.siom79.japicmp</groupId>
+                        <artifactId>japicmp-maven-plugin</artifactId>
+                        <version>${japicmp.version}</version>
+                        <executions>
+                            <execution>
+                                <id>compare-with-1.0.2</id>
+                                <phase>package</phase>
+                                <goals>
+                                    <goal>cmp</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                        <configuration>
+                            <oldVersion>
+                                <dependency>
+                                    <groupId>${project.groupId}</groupId>
+                                    <artifactId>${project.artifactId}</artifactId>
+                                    <version>1.0.2</version>
+                                </dependency>
+                            </oldVersion>
+                            <newVersion>
+                                <file>
+                                    <path>${project.build.directory}/${project.build.finalName}.jar</path>
+                                </file>
+                            </newVersion>
+                            <breakBuildOnBinaryIncompatibleModifications>true</breakBuildOnBinaryIncompatibleModifications>
+                            <breakBuildOnSourceIncompatibleModifications>true</breakBuildOnSourceIncompatibleModifications>
+                            <parameter>
+                                <accessModifier>public</accessModifier>
+                                <onlyModified>true</onlyModified>
+                                <ignoreMissingClasses>true</ignoreMissingClasses>
+                                <breakBuildOnBinaryIncompatibleModifications>true</breakBuildOnBinaryIncompatibleModifications>
+                                <breakBuildOnSourceIncompatibleModifications>true</breakBuildOnSourceIncompatibleModifications>
+                            </parameter>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
         </profile>
 
         <profile>
             <id>release</id>
             <build>
                 <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-enforcer-plugin</artifactId>
+                        <version>${maven.enforcer.plugin.version}</version>
+                        <executions>
+                            <execution>
+                                <id>enforce-public-release-version</id>
+                                <goals>
+                                    <goal>enforce</goal>
+                                </goals>
+                                <configuration>
+                                    <rules>
+                                        <requireProperty>
+                                            <property>project.version</property>
+                                            <regex>^(?!.*-SNAPSHOT$).+$</regex>
+                                            <message>The release profile rejects SNAPSHOT versions.</message>
+                                        </requireProperty>
+                                    </rules>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.sonatype.central</groupId>
+                        <artifactId>central-publishing-maven-plugin</artifactId>
+                        <version>0.8.0</version>
+                        <extensions>true</extensions>
+                        <configuration>
+                            <publishingServerId>Releases</publishingServerId>
+                            <autoPublish>true</autoPublish>
+                        </configuration>
+                    </plugin>
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-gpg-plugin</artifactId>

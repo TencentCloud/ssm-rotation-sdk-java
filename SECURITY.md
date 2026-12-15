@@ -24,14 +24,19 @@
 
 使用本 SDK 时，请遵循以下安全建议：
 
-1. **优先使用 CAM 角色认证**（`SsmAccount.withCamRole()`），避免在代码中硬编码 AK/SK
+1. **优先使用角色认证**（CVM 环境使用 `SsmAccount.withCamRole()`，TKE Pod 环境使用 `SsmAccount.withOidc()`），避免在代码中硬编码长期 AK/SK
 2. **不要将凭据提交到版本控制系统**，使用环境变量或配置文件管理敏感信息
 3. **定期轮转凭据**，利用 SSM 的自动轮转功能
 4. **限制 API 密钥权限**，遵循最小权限原则
 5. **及时更新 SDK 版本**，获取最新的安全修复
+6. **不要通过 `jdbcProperties` 传递账号密码**，数据库账号必须来自 `SSM_Current`
+7. **SQL Server 生产环境保持证书校验**，不要关闭 `encrypt` 或启用 `trustServerCertificate`
+8. **只加载可信方言扩展 JAR**，`ServiceLoader` 实现与应用运行在相同 JVM 权限下
+9. **不要在监听器、日志或指标中记录账号密码**，新代码使用不含凭据的 `RotationListener`
 
 ## 支持的版本
 
 | 版本 | 支持状态 |
 |------|---------| 
-| 1.0.x | ✅ 安全更新 |
+| 1.1.x | ✅ 安全更新 |
+| 1.0.x | ⚠️ 仅处理高危安全问题，建议升级到 1.1.x |
